@@ -1,0 +1,516 @@
+--- a/ntfs-3g/libntfs-3g/Makefile.am
++++ b/ntfs-3g/libntfs-3g/Makefile.am
+@@ -51,7 +51,7 @@
+ if WINDOWS
+ libntfs_3g_la_SOURCES += win32_io.c
+ else
+-libntfs_3g_la_SOURCES += unix_io.c cache_blocos.c cache_blocos_paginas.c cache_blocos.h cache_blocos_interno.h
++libntfs_3g_la_SOURCES += unix_io.c cache_blocos.c cache_blocos_paginas.c cache_blocos_antecipada.c cache_blocos.h cache_blocos_interno.h
+ endif
+ endif
+ 
+--- a/ntfs-3g/libntfs-3g/cache_blocos.h
++++ b/ntfs-3g/libntfs-3g/cache_blocos.h
+@@ -19,6 +19,9 @@
+ 
+ #include <stdint.h>
+ 
++/* Leitura antecipada (patch 0010): desligar com NTFSOFICIAL_LEITURA_ANTECIPADA=0; ligar com =1.
++ * Desenho: docs/planos/LEITURA_ANTECIPADA_2026-12-10.md. */
++
+ struct cache_blocos;
+ 
+ /* 1 se o cache deve ser usado (NTFSOFICIAL_CBCIO diferente de "0"). */
+@@ -32,6 +35,9 @@
+ int64_t cache_blocos_ler(struct cache_blocos *c, void *buf, int64_t count, int64_t offset);
+ int64_t cache_blocos_gravar(struct cache_blocos *c, const void *buf, int64_t count, int64_t offset);
+ 
++/* Bytes entregues por buffers de leitura antecipada (para os testes e o diagnóstico). */
++int64_t cache_blocos_antecipada_bytes(struct cache_blocos *c);
++
+ /* Bytes esperando o disco (para os testes). Nunca passa muito de 128 MiB: acima disso a gravação descarrega. */
+ int64_t cache_blocos_sujo(struct cache_blocos *c);
+ 
+--- a/ntfs-3g/libntfs-3g/cache_blocos_interno.h
++++ b/ntfs-3g/libntfs-3g/cache_blocos_interno.h
+@@ -19,6 +19,34 @@
+ #define FATIA		(1LL << 20)	/* a thread de descarga grava no máximo isto de cada vez */
+ #define LIMITE_SUJO	(128LL << 20)	/* 8 MB/s (HD USB lento) → fsync em ~16 s, longe dos 60 s do kext */
+ 
++/* Leitura antecipada (patch 0010, cache_blocos_antecipada.c): buffers À PARTE dos BLOCOS, para uma cópia grande não
++ * expulsar os metadados do cache. Cada buffer cobre um trecho alinhado de ANT_TAM bytes do disco. */
++#define ANT_TAM		(8LL << 20)
++#define ANT_BUFS	12		/* no máximo 96 MiB, alocados só quando preciso */
++#define ANT_FLUXOS	4		/* sequências acompanhadas ao mesmo tempo (cópia + torrent + ...) */
++#define ANT_ADIANTE	3		/* buffers à frente de cada fluxo (24 MiB) */
++#define ANT_GATILHO	3		/* pedidos seguidos, um onde o outro terminou, para virar sequência */
++#define ANT_PEDIDO_MIN	(64LL << 10)	/* pedido menor que isto (metadado, torrent) nunca forma sequência */
++
++#define ANT_LIGADA_PADRAO 1	/* sem a variável de ambiente */
++
++enum { ANT_LIVRE, ANT_LENDO, ANT_PRONTO };
++
++struct ant_buf {
++	int64_t inicio;		/* alinhado a ANT_TAM */
++	int64_t tam;		/* ANT_TAM, ou menos no fim do disco */
++	char *dados;
++	int estado;
++	int invalido;		/* uma gravação passou por cima enquanto lia: descartar ao terminar */
++	uint64_t uso;
++};
++
++struct ant_fluxo {
++	int64_t proximo;	/* onde o próximo pedido da sequência deve começar */
++	uint32_t seq;		/* pedidos seguidos até aqui; 0 = fluxo livre */
++	uint64_t uso;
++};
++
+ struct bloco {
+ 	int64_t inicio;		/* posição no disco; -1 = livre */
+ 	char *dados;
+@@ -48,6 +76,16 @@
+ 	int parar;
+ 	int erro;		/* errno de uma descarga em segundo plano que falhou */
+ 	struct cache_blocos *proximo;
++	/* leitura antecipada; tudo com a trava, menos o pread da thread */
++	int ant_ligada;
++	struct ant_buf ant[ANT_BUFS];
++	struct ant_fluxo ant_fluxo[ANT_FLUXOS];
++	int64_t ant_falhou;	/* trecho cuja leitura antecipada falhou (-1 = nenhum): não tentar de novo até passarem dele */
++	int64_t ant_bytes;	/* bytes entregues por buffers antecipados */
++	pthread_cond_t ant_sinal;	/* acorda a thread de leitura antecipada */
++	pthread_cond_t ant_pronto;	/* um buffer terminou de ler (ou foi descartado) */
++	pthread_t ant_fio;
++	int ant_rodando;
+ };
+ /* mapas de páginas */
+ 
+@@ -68,4 +106,13 @@
+ int descarregar_tudo(struct cache_blocos *c);
+ int conter_sujo(struct cache_blocos *c);
+ 
++/* cache_blocos_antecipada.c (todas com a trava) */
++void ant_iniciar(struct cache_blocos *c);
++void ant_fluxo_pedido(struct cache_blocos *c, int64_t offset, int64_t count);
++int64_t ant_servir(struct cache_blocos *c, char *dst, int64_t p, int64_t parte);
++void ant_invalidar(struct cache_blocos *c, int64_t off, int64_t tam);
++void ant_parar(struct cache_blocos *c);		/* sem a trava: acorda e espera a thread */
++void ant_liberar(struct cache_blocos *c);	/* depois de ant_parar */
++void ant_no_filho(struct cache_blocos *c);	/* depois do fork, no filho: a thread ficou no pai */
++
+ #endif
+--- a/ntfs-3g/libntfs-3g/cache_blocos.c
++++ b/ntfs-3g/libntfs-3g/cache_blocos.c
+@@ -66,6 +66,7 @@
+ 
+ 	for (c = lista; c; c = c->proximo) {
+ 		c->fio_rodando = 0;	/* a thread ficou no pai */
++		ant_no_filho(c);
+ 		pthread_mutex_unlock(&c->trava);
+ 	}
+ 	pthread_mutex_unlock(&lista_trava);
+@@ -190,6 +191,7 @@
+ 	pthread_mutex_init(&c->trava, NULL);
+ 	pthread_cond_init(&c->sinal, NULL);
+ 	pthread_cond_init(&c->livre, NULL);
++	ant_iniciar(c);
+ 	pthread_once(&atfork_uma_vez, registrar_atfork);
+ 	pthread_mutex_lock(&lista_trava);
+ 	c->proximo = lista;
+@@ -214,12 +216,23 @@
+ 	}
+ 	pthread_mutex_lock(&c->trava);
+ 	garantir_fio(c);
++	ant_fluxo_pedido(c, offset, count);
+ 	while (feito < count) {
+ 		p = offset + feito;
+ 		inicio = p - p % c->bloco;
+ 		dentro = p - inicio;
+ 		parte = count - feito < c->bloco - dentro ? count - feito : c->bloco - dentro;
+ 		b = achar(c, inicio);
++		if (!b && c->ant_ligada) {
++			/* leitura antecipada (0010): só onde não há bloco, que pode ter página suja */
++			int64_t n = ant_servir(c, (char *)buf + feito, p, parte);
++
++			if (n > 0) {
++				feito += n;
++				continue;
++			}
++			b = achar(c, inicio);	/* a espera por um buffer em leitura solta a trava */
++		}
+ 		if (!b && parte >= LEITURA_DIRETA && !(p % c->pagina) && !(parte % c->pagina)) {
+ 			/* leitura grande de um trecho sem nada no cache: direto, sem ocupar bloco */
+ 			if (ler_disco(c, (char *)buf + feito, p, parte)) {
+@@ -277,6 +290,7 @@
+ 			err = errno;
+ 			break;
+ 		}
++		ant_invalidar(c, p, parte);	/* nenhum buffer antecipado pode devolver o que havia antes */
+ 		memcpy(b->dados + dentro, (const char *)buf + feito, (size_t)parte);
+ 		for (k = p0; k < p1; k++) {
+ 			pos(b->valida, k);
+@@ -339,6 +353,7 @@
+ 	c->parar = 1;
+ 	pthread_cond_signal(&c->sinal);
+ 	pthread_mutex_unlock(&c->trava);
++	ant_parar(c);
+ 	if (c->fio_rodando)
+ 		pthread_join(c->fio, NULL);
+ 	r = cache_blocos_descarregar(c);
+@@ -356,6 +371,7 @@
+ 		free(c->b[i].suja);
+ 	}
+ 	free(c->fatia);
++	ant_liberar(c);
+ 	pthread_mutex_destroy(&c->trava);
+ 	pthread_cond_destroy(&c->sinal);
+ 	pthread_cond_destroy(&c->livre);
+--- a/ntfs-3g/libntfs-3g/cache_blocos_paginas.c
++++ b/ntfs-3g/libntfs-3g/cache_blocos_paginas.c
+@@ -11,11 +11,23 @@
+ 
+ /* ---------- disco ---------- */
+ 
++#ifdef CACHE_BLOCOS_TESTE
++/* só no teste: chamado antes de toda leitura do disco; devolve um errno para simular falha */
++int (*cache_blocos_teste_leitura)(int64_t off, int64_t tam);
++#endif
++
+ int ler_disco(struct cache_blocos *c, char *dst, int64_t off, int64_t tam)
+ {
+ 	int64_t lim = tam, feito = 0;
+ 	ssize_t n;
+ 
++#ifdef CACHE_BLOCOS_TESTE
++	if (cache_blocos_teste_leitura && (n = cache_blocos_teste_leitura(off, tam))) {
++		errno = (int)n;
++		return -1;
++	}
++#endif
++
+ 	if (c->tamanho > 0) {
+ 		if (off >= c->tamanho)
+ 			lim = 0;
+--- a/ntfs-3g/libntfs-3g/cache_blocos_antecipada.c
++++ b/ntfs-3g/libntfs-3g/cache_blocos_antecipada.c
+@@ -0,0 +1,320 @@
++/*
++ * ntfsoficial: leitura antecipada do cache de blocos (patch 0010). Plano e medições:
++ * docs/planos/LEITURA_ANTECIPADA_2026-12-10.md. Interface em cache_blocos.h e cache_blocos_interno.h.
++ *
++ * O que faz o Tuxera (REA, driver 27.0.1: StartPrefetchThread / PrefetchLoop): uma thread própria lê os 2 blocos
++ * seguintes quando a leitura chega ao fim de um bloco. Aqui:
++ *  - fluxo: o pedido que começa onde o anterior terminou, ANT_GATILHO vezes seguidas, é uma sequência. Ficam
++ *    ANT_FLUXOS acompanhadas (uma cópia e um torrent ao mesmo tempo). Pedido pequeno (< ANT_PEDIDO_MIN) não conta;
++ *  - a thread lê ANT_ADIANTE buffers de ANT_TAM à frente de cada sequência, para buffers à PARTE dos 32 blocos
++ *    (a cópia de um filme não expulsa MFT e índices do cache). O pread é feito SEM a trava: o buffer fica
++ *    ANT_LENDO e quem precisa dele espera ant_pronto; os outros pedidos seguem;
++ *  - gravação por cima de um buffer pronto o descarta; por cima de um buffer lendo o marca `invalido`, e a thread o
++ *    descarta ao terminar (o disco pode ter sido lido antes da gravação). Trecho com bloco do cache sujo ou em
++ *    descarga NÃO é adiantado: o disco ainda tem o dado velho e uma gravação anterior não passaria por aqui;
++ *  - erro na leitura antecipada é descartado: o pedido real lê do disco e recebe o erro real;
++ *  - só entrega o que está em buffer quando NÃO há bloco do cache naquele trecho (o bloco manda: pode ter página suja);
++ *  - fork, destruição e fim do disco: mesma disciplina da thread de descarga (ver cache_blocos.c).
++ */
++#include <errno.h>
++#include <pthread.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++
++#include "cache_blocos_interno.h"
++
++#ifdef CACHE_BLOCOS_TESTE
++/* só no teste: chamado pela thread, sem a trava, depois do pread; devolve um errno para simular falha */
++int (*cache_blocos_teste_antecipada)(int64_t off, int64_t tam);
++#endif
++
++static struct ant_buf *ant_achar(struct cache_blocos *c, int64_t inicio)
++{
++	int i;
++
++	for (i = 0; i < ANT_BUFS; i++)
++		if (c->ant[i].estado != ANT_LIVRE && c->ant[i].inicio == inicio)
++			return &c->ant[i];
++	return NULL;
++}
++
++/* Bloco do cache que cobre parte do trecho e tem dado que o disco ainda não tem. */
++static int ant_sujo(struct cache_blocos *c, int64_t inicio, int64_t tam)
++{
++	int i;
++
++	for (i = 0; i < BLOCOS; i++)
++		if (c->b[i].inicio != -1 && c->b[i].inicio < inicio + tam && c->b[i].inicio + c->bloco > inicio &&
++		    (c->b[i].sujas || c->b[i].em_descarga))
++			return 1;
++	return 0;
++}
++
++static int ant_fluxo_ativo(const struct ant_fluxo *f)
++{
++	return f->seq >= ANT_GATILHO;
++}
++
++/* O buffer está na janela de algum fluxo ativo (vai ser lido logo)? Esses não servem para reaproveitar. */
++static int ant_util(struct cache_blocos *c, const struct ant_buf *b)
++{
++	int i;
++	int64_t base;
++
++	for (i = 0; i < ANT_FLUXOS; i++) {
++		if (!ant_fluxo_ativo(&c->ant_fluxo[i]))
++			continue;
++		base = c->ant_fluxo[i].proximo - c->ant_fluxo[i].proximo % ANT_TAM;
++		if (b->inicio >= base && b->inicio < base + ANT_ADIANTE * ANT_TAM)
++			return 1;
++	}
++	return 0;
++}
++
++static struct ant_buf *ant_vitima(struct cache_blocos *c)
++{
++	struct ant_buf *v = NULL;
++	int i;
++
++	for (i = 0; i < ANT_BUFS; i++) {
++		if (c->ant[i].estado == ANT_LIVRE)
++			return &c->ant[i];
++		if (c->ant[i].estado == ANT_PRONTO && !ant_util(c, &c->ant[i]) && (!v || c->ant[i].uso < v->uso))
++			v = &c->ant[i];
++	}
++	return v;
++}
++
++/* O trecho que falhou fica de lado até nenhum fluxo estar antes dele. */
++static void ant_esquecer_falha(struct cache_blocos *c)
++{
++	int i;
++
++	if (c->ant_falhou < 0)
++		return;
++	for (i = 0; i < ANT_FLUXOS; i++)
++		if (ant_fluxo_ativo(&c->ant_fluxo[i]) && c->ant_fluxo[i].proximo <= c->ant_falhou + ANT_TAM)
++			return;
++	c->ant_falhou = -1;
++}
++
++/* Escolhe o próximo buffer a ler e o marca ANT_LENDO. NULL = nada a fazer. */
++static struct ant_buf *ant_trabalho(struct cache_blocos *c)
++{
++	struct ant_buf *v;
++	int64_t base, addr, tam;
++	int i, j;
++
++	ant_esquecer_falha(c);
++	for (i = 0; i < ANT_FLUXOS; i++) {
++		if (!ant_fluxo_ativo(&c->ant_fluxo[i]))
++			continue;
++		base = c->ant_fluxo[i].proximo - c->ant_fluxo[i].proximo % ANT_TAM;
++		for (j = 0; j < ANT_ADIANTE; j++) {
++			addr = base + j * ANT_TAM;
++			if (addr >= c->tamanho)
++				break;
++			tam = c->tamanho - addr < ANT_TAM ? c->tamanho - addr : ANT_TAM;
++			if (ant_achar(c, addr) || addr == c->ant_falhou || ant_sujo(c, addr, tam))
++				continue;
++			v = ant_vitima(c);
++			if (!v)
++				return NULL;
++			if (!v->dados && !(v->dados = valloc((size_t)ANT_TAM)))
++				return NULL;
++			v->inicio = addr;
++			v->tam = tam;
++			v->estado = ANT_LENDO;
++			v->invalido = 0;
++			v->uso = ++c->relogio;
++			return v;
++		}
++	}
++	return NULL;
++}
++
++static void *ant_leitor(void *arg)
++{
++	struct cache_blocos *c = arg;
++	struct ant_buf *v;
++	int64_t inicio, tam;
++	int r, err;
++
++	pthread_mutex_lock(&c->trava);
++	while (!c->parar) {
++		v = ant_trabalho(c);
++		if (!v) {
++			pthread_cond_wait(&c->ant_sinal, &c->trava);
++			continue;
++		}
++		inicio = v->inicio;
++		tam = v->tam;
++		pthread_mutex_unlock(&c->trava);
++		r = ler_disco(c, v->dados, inicio, tam);	/* sem a trava: o buffer é só nosso enquanto está LENDO */
++		err = errno;
++#ifdef CACHE_BLOCOS_TESTE
++		if (!r && cache_blocos_teste_antecipada && (err = cache_blocos_teste_antecipada(inicio, tam)))
++			r = -1;
++#endif
++		pthread_mutex_lock(&c->trava);
++		if (r) {	/* erro: descarta; o pedido real vai ao disco e recebe o erro verdadeiro */
++			c->ant_falhou = inicio;
++			v->estado = ANT_LIVRE;
++		} else if (v->invalido || c->parar) {
++			v->estado = ANT_LIVRE;
++		} else {
++			v->estado = ANT_PRONTO;
++		}
++		(void)err;
++		v->invalido = 0;
++		pthread_cond_broadcast(&c->ant_pronto);
++	}
++	pthread_mutex_unlock(&c->trava);
++	return NULL;
++}
++
++/* ---------- interface (com a trava, salvo onde dito) ---------- */
++
++void ant_iniciar(struct cache_blocos *c)
++{
++	const char *v = getenv("NTFSOFICIAL_LEITURA_ANTECIPADA");
++
++	c->ant_ligada = v && v[0] && !v[1] ? v[0] == '1' : ANT_LIGADA_PADRAO;
++	if (c->tamanho <= 0)	/* sem o tamanho não dá para saber onde o disco acaba */
++		c->ant_ligada = 0;
++	c->ant_falhou = -1;
++	pthread_cond_init(&c->ant_sinal, NULL);
++	pthread_cond_init(&c->ant_pronto, NULL);
++}
++
++/* Registra um pedido de leitura [offset, offset+count) e, se virou sequência, acorda a thread. */
++void ant_fluxo_pedido(struct cache_blocos *c, int64_t offset, int64_t count)
++{
++	struct ant_fluxo *f = NULL, *v = NULL;
++	int i;
++
++	if (!c->ant_ligada || count < ANT_PEDIDO_MIN)
++		return;
++	for (i = 0; i < ANT_FLUXOS; i++) {
++		if (c->ant_fluxo[i].seq && c->ant_fluxo[i].proximo == offset) {
++			f = &c->ant_fluxo[i];
++			break;
++		}
++		if (!v || c->ant_fluxo[i].seq == 0 || (v->seq && c->ant_fluxo[i].uso < v->uso))
++			v = &c->ant_fluxo[i];
++	}
++	if (!f) {
++		f = v;
++		f->seq = 0;
++	}
++	f->seq++;
++	f->proximo = offset + count;
++	f->uso = ++c->relogio;
++	if (!ant_fluxo_ativo(f))
++		return;
++	if (!c->ant_rodando) {
++		if (pthread_create(&c->ant_fio, NULL, ant_leitor, c)) {
++			c->ant_ligada = 0;
++			return;
++		}
++		c->ant_rodando = 1;
++	}
++	pthread_cond_signal(&c->ant_sinal);
++}
++
++/* Copia para dst o que houver em buffer a partir de p (no máximo `parte`, sem passar do buffer). Espera o buffer
++ * se ele ainda está sendo lido. Devolve os bytes copiados; 0 = não tem (ler direto). Pode soltar a trava. */
++int64_t ant_servir(struct cache_blocos *c, char *dst, int64_t p, int64_t parte)
++{
++	struct ant_buf *b;
++	int64_t fim, n;
++
++	for (;;) {
++		b = ant_achar(c, p - p % ANT_TAM);
++		if (!b)
++			return 0;
++		if (b->estado == ANT_LENDO) {
++			pthread_cond_wait(&c->ant_pronto, &c->trava);
++			continue;
++		}
++		fim = b->inicio + b->tam;
++		if (p >= fim)
++			return 0;
++		n = fim - p < parte ? fim - p : parte;
++		memcpy(dst, b->dados + (p - b->inicio), (size_t)n);
++		c->ant_bytes += n;
++		b->uso = ++c->relogio;
++		if (p + n >= fim) {	/* consumido: o lugar fica livre para o próximo */
++			b->estado = ANT_LIVRE;
++			pthread_cond_signal(&c->ant_sinal);
++		}
++		return n;
++	}
++}
++
++/* Gravação em [off, off+tam): nenhum buffer pode devolver o que havia antes. */
++void ant_invalidar(struct cache_blocos *c, int64_t off, int64_t tam)
++{
++	int64_t ini = off - off % c->pagina, fim = off + tam;
++	int i;
++
++	fim += (c->pagina - fim % c->pagina) % c->pagina;
++	for (i = 0; i < ANT_BUFS; i++) {
++		struct ant_buf *b = &c->ant[i];
++
++		if (b->estado == ANT_LIVRE || b->inicio >= fim || b->inicio + b->tam <= ini)
++			continue;
++		if (b->estado == ANT_PRONTO)
++			b->estado = ANT_LIVRE;
++		else
++			b->invalido = 1;
++	}
++}
++
++/* Sem a trava, depois de c->parar = 1. */
++void ant_parar(struct cache_blocos *c)
++{
++	pthread_mutex_lock(&c->trava);
++	pthread_cond_broadcast(&c->ant_sinal);
++	pthread_mutex_unlock(&c->trava);
++	if (c->ant_rodando) {
++		pthread_join(c->ant_fio, NULL);
++		c->ant_rodando = 0;
++	}
++}
++
++void ant_liberar(struct cache_blocos *c)
++{
++	int i;
++
++	for (i = 0; i < ANT_BUFS; i++)
++		free(c->ant[i].dados);
++	pthread_cond_destroy(&c->ant_sinal);
++	pthread_cond_destroy(&c->ant_pronto);
++}
++
++/* No filho do fork: a thread ficou no pai e um buffer "lendo" nunca terminaria. A trava já foi solta. */
++void ant_no_filho(struct cache_blocos *c)
++{
++	int i;
++
++	c->ant_rodando = 0;
++	for (i = 0; i < ANT_BUFS; i++) {
++		if (c->ant[i].estado == ANT_LENDO)
++			c->ant[i].estado = ANT_LIVRE;
++		c->ant[i].invalido = 0;
++	}
++	pthread_cond_init(&c->ant_sinal, NULL);	/* sem ninguém esperando: o estado herdado não vale */
++	pthread_cond_init(&c->ant_pronto, NULL);
++}
++
++int64_t cache_blocos_antecipada_bytes(struct cache_blocos *c)
++{
++	int64_t n;
++
++	pthread_mutex_lock(&c->trava);
++	n = c->ant_bytes;
++	pthread_mutex_unlock(&c->trava);
++	return n;
++}

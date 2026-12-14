@@ -1,0 +1,119 @@
+--- a/kext/osxfuse/fuse_biglock_vnops.c	2026-12-08 06:19:43
++++ b/kext/osxfuse/fuse_biglock_vnops.c	2026-12-08 06:19:43
+@@ -579,6 +579,17 @@
+ 		fuse_vnop_rename, ap);
+ }
+ 
++#if VERSION_MAJOR >= 16
++/* ntfsoficial: renamex com RENAME_EXCL (ver fuse_vnop_renamex), com as mesmas travas do rename */
++FUSE_VNOP_EXPORT
++int
++fuse_biglock_vnop_renamex(struct vnop_renamex_args *ap)
++{
++	nodelocked_quad_vnop(ap->a_tdvp, ap->a_fdvp, ap->a_fvp, ap->a_tvp,
++		fuse_vnop_renamex, ap);
++}
++#endif
++
+ /*
+  *  struct vnop_revoke_args {
+  *      struct vnodeop_desc  *a_desc;
+@@ -775,6 +786,9 @@
+     { &vnop_removexattr_desc,   (fuse_vnode_op_t) fuse_biglock_vnop_removexattr   },
+ #endif /* M_OSXFUSE_ENABLE_XATTR */
+     { &vnop_rename_desc,        (fuse_vnode_op_t) fuse_biglock_vnop_rename        },
++#if VERSION_MAJOR >= 16
++    { &vnop_renamex_desc,       (fuse_vnode_op_t) fuse_biglock_vnop_renamex       },
++#endif
+     { &vnop_revoke_desc,        (fuse_vnode_op_t) fuse_biglock_vnop_revoke        },
+     { &vnop_rmdir_desc,         (fuse_vnode_op_t) fuse_biglock_vnop_rmdir         },
+ //  { &vnop_searchfs_desc,      (fuse_vnode_op_t) fuse_biglock_vnop_searchfs      },
+--- a/kext/osxfuse/fuse_biglock_vnops.h	2026-12-08 06:19:43
++++ b/kext/osxfuse/fuse_biglock_vnops.h	2026-12-08 06:19:43
+@@ -248,6 +248,10 @@
+ 
+ FUSE_VNOP_EXPORT int fuse_biglock_vnop_rename(struct vnop_rename_args *ap);
+ 
++#if VERSION_MAJOR >= 16
++FUSE_VNOP_EXPORT int fuse_biglock_vnop_renamex(struct vnop_renamex_args *ap);
++#endif
++
+ FUSE_VNOP_EXPORT int fuse_biglock_vnop_revoke(struct vnop_revoke_args *ap);
+ 
+ FUSE_VNOP_EXPORT int fuse_biglock_vnop_rmdir(struct vnop_rmdir_args *ap);
+--- a/kext/osxfuse/fuse_vfsops.c	2026-12-08 06:19:43
++++ b/kext/osxfuse/fuse_vfsops.c	2026-12-08 06:19:43
+@@ -879,7 +879,7 @@
+ #if VERSION_MAJOR >= 16
+ //      | VOL_CAP_INT_CLONE
+ //      | VOL_CAP_INT_RENAME_SWAP
+-//      | VOL_CAP_INT_RENAME_EXCL
++        | VOL_CAP_INT_RENAME_EXCL     /* ntfsoficial: fuse_vnop_renamex */
+ #endif
+         ;
+ 
+--- a/kext/osxfuse/fuse_vnops.c	2026-12-08 06:19:43
++++ b/kext/osxfuse/fuse_vnops.c	2026-12-08 06:19:43
+@@ -3377,7 +3377,42 @@
+     return err;
+ }
+ 
++#if VERSION_MAJOR >= 16
+ /*
++ * ntfsoficial: renamex_np(2) com RENAME_EXCL ("não sobrescrever"). Sem este vnop o xnu devolve ENOTSUP (45) para
++ * qualquer flag, e quem usa RENAME_EXCL para dar o nome final a uma cópia (FinderX 1.9, `cp` de outros programas)
++ * falhava no último passo (08/12/2026: cópia de 16 GB jogada fora). O Tuxera 27.0.1 também não tem renamex (kext sem
++ * _vnop_renamex_desc; docs/correcoes/2026-12-08_rename-exclusivo.md): aqui vamos além dele.
++ * EXCL: o destino que o namei achou (a_tvp) existe -> EEXIST; senão é o rename comum, que já não sobrescreve nada.
++ * SWAP e os outros flags: o NTFS-3G não troca dois nomes de uma vez -> ENOTSUP, como antes.
++ */
++FUSE_VNOP_EXPORT
++int
++fuse_vnop_renamex(struct vnop_renamex_args *ap)
++{
++    struct vnop_rename_args ra;
++
++    if (ap->a_flags & ~VFS_RENAME_EXCL) {
++        return ENOTSUP;
++    }
++    if ((ap->a_flags & VFS_RENAME_EXCL) && ap->a_tvp != NULLVP) {
++        return EEXIST;
++    }
++
++    ra.a_desc    = &vnop_rename_desc;
++    ra.a_fdvp    = ap->a_fdvp;
++    ra.a_fvp     = ap->a_fvp;
++    ra.a_fcnp    = ap->a_fcnp;
++    ra.a_tdvp    = ap->a_tdvp;
++    ra.a_tvp     = ap->a_tvp;
++    ra.a_tcnp    = ap->a_tcnp;
++    ra.a_context = ap->a_context;
++
++    return fuse_vnop_rename(&ra);
++}
++#endif /* VERSION_MAJOR >= 16 */
++
++/*
+  *  struct vnop_revoke_args {
+  *      struct vnodeop_desc  *a_desc;
+  *      vnode_t               a_vp;
+@@ -4286,7 +4321,7 @@
+ #endif /* M_OSXFUSE_ENABLE_XATTR */
+     { &vnop_rename_desc,          (fuse_vnode_op_t)fuse_vnop_rename          },
+ #if VERSION_MAJOR >= 16
+-//  { &vnop_renamex_desc,         (fuse_vnode_op_t)fuse_vnop_renamex         },
++    { &vnop_renamex_desc,         (fuse_vnode_op_t)fuse_vnop_renamex         },
+ #endif
+     { &vnop_revoke_desc,          (fuse_vnode_op_t)fuse_vnop_revoke          },
+     { &vnop_rmdir_desc,           (fuse_vnode_op_t)fuse_vnop_rmdir           },
+--- a/kext/osxfuse/fuse_vnops.h	2026-12-08 06:19:43
++++ b/kext/osxfuse/fuse_vnops.h	2026-12-08 06:19:43
+@@ -120,7 +120,7 @@
+ FUSE_VNOP_EXPORT int fuse_vnop_rename(struct vnop_rename_args *ap);
+ 
+ #if VERSION_MAJOR >= 16
+-// FUSE_VNOP_EXPORT int fuse_vnop_renamex(struct vnop_renamex_args *ap);
++FUSE_VNOP_EXPORT int fuse_vnop_renamex(struct vnop_renamex_args *ap);
+ #endif
+ 
+ FUSE_VNOP_EXPORT int fuse_vnop_revoke(struct vnop_revoke_args *ap);

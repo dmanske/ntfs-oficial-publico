@@ -87,6 +87,8 @@ ntfs-oficial/
   script). README e LICENSE (GPL-2.0) vêm de `publico/`. `--release` cria a Release com o `.pkg`.
 - Nunca editar o público direto: muda aqui, faz commit, roda o `publicar.sh`.
 
+**Trava de tamanho (600 linhas):** `app/Tests/NTFSOficialMotorTests/TamanhoDosArquivosTests.swift` falha se um arquivo de código (swift, c, h, m, sh, py; fora `terceiros/`, `build/` e testes) passar de 600 linhas; hoje nenhum passa e a lista de tetos está vazia. Rodar na pasta `app/`: `swift test --filter TamanhoDosArquivosTests`.
+
 ## 4. Documentação
 
 Tudo em `docs/`, índice em [`docs/README.md`](README.md).

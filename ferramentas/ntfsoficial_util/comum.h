@@ -65,7 +65,7 @@ typedef struct {
     bool normalizacao;         /* EnableNormalization: nomes Unicode NFD <-> NFC (nfconv) */
     bool recuperacao;          /* EnableAutomaticRecovery: reaplica o journal do Windows (ntfsrecover) antes de montar */
     bool sfm;                  /* EnableSFMConversions: nomes com : * ? " < > | gravados como caracteres SFM (sfmconv) */
-    bool cache;                /* EnableCaching: gravação assíncrona com o cache do macOS (nosyncwrites) */
+    bool cache;                /* EnableCaching: cache de blocos do driver (patch 0009); 0 = NTFSOFICIAL_CBCIO=0 */
     bool raw;                  /* EnableRawDevices: montar por /dev/rdiskN (mais rápido; padrão do Tuxera) */
     int  modo_xattr;           /* XattrMode: 0 nenhum, 1 auto_xattr, 2 atributos nativos (padrão) */
     long iosize;               /* IOSize: bytes por operação (o Tuxera usa 1 MiB) */

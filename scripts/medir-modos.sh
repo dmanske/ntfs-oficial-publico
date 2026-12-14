@@ -1,6 +1,6 @@
 #!/bin/bash
-# Compara gravação assíncrona (padrão: EnableCaching = 1 -> nosyncwrites) e síncrona (como o Tuxera monta: o kext
-# só liga MNT_ASYNC com nosyncwrites, e nenhum programa do Tuxera passa essa opção; REA, 18/10/2026).
+# Compara o padrão com o modo sem cache. Até a 0.2.4: assíncrono (nosyncwrites) × síncrono. Desde a 0.2.5 os dois
+# são síncronos (como o Tuxera): padrão = com o cache de blocos do driver; disable-caching = sem cache (NTFSOFICIAL_CBCIO=0).
 # Sem sudo: o modo síncrono é ligado pelo arquivo de controle /.NTFS-Oficial/disable-caching no próprio disco,
 # que é apagado no fim.
 #   bash scripts/medir-modos.sh /Volumes/Filmes [MB_do_arquivo_grande] [quantidade_de_arquivos_pequenos]

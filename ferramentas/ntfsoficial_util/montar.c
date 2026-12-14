@@ -89,11 +89,12 @@ static void montar_opcoes(char *o, const preferencias_t *p, const controle_t *c,
         default: juntar(o, "streams_interface=openxattr,native_xattr"); break;
     }
     juntar(o, "norecover");                         /* o replay é feito antes, pelo ntfsrecover (ver acima) */
-    /* Sem isto o kext do osxfuse monta síncrono (fuse_vfsops.c: sem FUSE_MOPT_NO_SYNCWRITES liga
-     * MNT_SYNCHRONOUS): cada gravação espera o disco, 21 MB/s no SSD USB (17/10/2026). O kext do Tuxera
-     * também monta SÍNCRONO: o ramo assíncrono dele exige nosyncwrites, que nenhum programa do Tuxera passa
-     * (REA). O nosso monta assíncrono por escolha, pelo desempenho (docs/modulos/desempenho.md). */
-    if (p->cache && !c->sem_cache) juntar(o, "nosyncwrites");
+    /* Monta SÍNCRONO, como o Tuxera (nenhum programa dele passa nosyncwrites; a ajuda do mount_tuxera_ntfs
+     * chama a opção de "dangerous", REA 27.0.1). Até a 0.2.4 o nosso passava nosyncwrites: o macOS juntava GBs
+     * de gravações e despejava de uma vez no driver, e um torrent grande congelou o Mac (08/12/2026,
+     * docs/correcoes/2026-12-09_congelamento-com-gravacao-assincrona.md). A velocidade agora vem do cache de
+     * blocos do driver (patch 0009, o cbcio do Tuxera); EnableCaching = 0 ou disable-caching desligam esse
+     * cache: montar() põe NTFSOFICIAL_CBCIO=0 no ambiente, que o driver e o ntfsrecover herdam. */
 
     char copia[1024];
     strlcpy(copia, ponto, sizeof(copia));
@@ -295,6 +296,8 @@ int montar(int argc, char *argv[])
 
     controle_t c;
     controle_ler(dispositivo, &c);
+    /* cache de blocos desligado (ver montar_opcoes): vale já para o ntfsrecover do preparar_gravacao */
+    if (!p.cache || c.sem_cache) setenv("NTFSOFICIAL_CBCIO", "0", 1);
 
     /* Disco sujo/hibernado: reaplica o journal se der; senão a montagem sai só para leitura */
     motivo_t motivo = MOTIVO_SUJO;
