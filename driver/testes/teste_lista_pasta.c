@@ -1,5 +1,5 @@
 /*
- * Teste da lista de pasta (driver/patches/0011), sem montar nada. Rodar: bash scripts/testar-lista-pasta.sh
+ * Teste da lista de pasta (driver/patches/0011 e 0012), sem montar nada. Rodar: bash scripts/testar-lista-pasta.sh
  * O "kernel" daqui faz como o kext: pede a partir da posição do último nome que recebeu, até vir vazio.
  *
  * Casos:
@@ -11,7 +11,9 @@
  *  6. pasta reaberta no meio (descritor novo, posição antiga): continua;
  *  7. a pasta muda no meio e a lista é refeita: só nomes inteiros;
  *  8. erro ao montar: cancelar não deixa nada para trás;
- *  9. a pasta muda entre duas leituras intercaladas: cada uma termina com a lista que começou.
+ *  9. a pasta muda entre duas leituras intercaladas: cada uma termina com a lista que começou;
+ * 10. a pasta muda depois que uma leitura recebeu tudo e outra começou: o fim da primeira continua vazio (pendência 25),
+ *     no mesmo descritor e com a pasta reaberta.
  */
 #include <stdint.h>
 #include <stdio.h>
@@ -135,8 +137,31 @@ int main(void)
 		}
 		na_pasta = 510;
 		ate_o_fim(l, &nova, 4096);
-		pedir(l, &q, 4096, 0);	/* a antiga só enxerga o que veio depois do ponto dela */
-		CONFERIR(q.proximo >= 500, "a antiga voltou");
+		q.fim = 0;
+		pedir(l, &q, 4096, 0);	/* a que terminou continua terminada */
+		CONFERIR(q.fim && q.proximo == 500, "a antiga voltou");
+		na_pasta = 500;
+	}
+	for (int pedir_o_fim = 0; pedir_o_fim < 2; pedir_o_fim++) {	/* 10 */
+		struct leitura a = { 0 }, b = { .primeiro = -1 };
+
+		while (a.proximo < na_pasta)
+			pedir(l, &a, 4096, 0);
+		if (pedir_o_fim)
+			pedir(l, &a, 4096, 0);
+		primeiro = -1;	/* nasce um arquivo antes de todos */
+		na_pasta = 501;
+		pedir(l, &b, 4096, 0);
+		a.fim = 0;
+		pedir(l, &a, 4096, 0);
+		CONFERIR(a.fim && a.proximo == 500, "nome repetido depois do fim");
+		outra = lista_pasta_criar();
+		a.fim = 0;
+		pedir(outra, &a, 4096, 0);
+		CONFERIR(a.fim && a.proximo == 500, "nome repetido depois do fim, pasta reaberta");
+		lista_pasta_destruir(outra);
+		ate_o_fim(l, &b, 4096);
+		primeiro = 0;
 		na_pasta = 500;
 	}
 	{	/* 5 */

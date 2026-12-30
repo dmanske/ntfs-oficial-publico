@@ -21,16 +21,24 @@ static int comparar(const void *a, const void *b)
 	return strcmp(*(char *const *)a, *(char *const *)b);
 }
 
+/* Erro ao ler não pode passar por "pasta vazia". */
+static void morrer(const char *o_que)
+{
+	perror(o_que);
+	_exit(3);
+}
+
 static void por_readdir(const char *pasta)
 {
 	DIR *d = opendir(pasta);
 	struct dirent *e;
 
-	while (d && (e = readdir(d)))
+	if (!d)
+		morrer("opendir");
+	while ((e = readdir(d)))
 		if (strcmp(e->d_name, ".") && strcmp(e->d_name, ".."))
 			nomes[n++] = strdup(e->d_name);
-	if (d)
-		closedir(d);
+	closedir(d);
 }
 
 static void por_bulk(const char *pasta)
@@ -39,7 +47,9 @@ static void por_bulk(const char *pasta)
 	struct attrlist a = { .bitmapcount = ATTR_BIT_MAP_COUNT, .commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME };
 	int fd = open(pasta, O_RDONLY | O_DIRECTORY), q;
 
-	while (fd >= 0 && (q = getattrlistbulk(fd, &a, buf, sizeof(buf), 0)) > 0) {
+	if (fd < 0)
+		morrer("open");
+	while ((q = getattrlistbulk(fd, &a, buf, sizeof(buf), 0)) > 0) {
 		char *p = buf;
 
 		while (q--) {
@@ -49,6 +59,8 @@ static void por_bulk(const char *pasta)
 			p += *(uint32_t *)p;
 		}
 	}
+	if (q < 0)
+		morrer("getattrlistbulk");
 	close(fd);
 }
 

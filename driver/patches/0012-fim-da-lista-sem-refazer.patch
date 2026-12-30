@@ -1,0 +1,126 @@
+--- a/ntfs-3g/src/lista_pasta.c
++++ b/ntfs-3g/src/lista_pasta.c
+@@ -1,5 +1,5 @@
+ /*
+- * Lista de uma pasta aberta, para várias leituras ao mesmo tempo (NTFS Oficial, patch 0011). Ver lista_pasta.h.
++ * Lista de uma pasta aberta, para várias leituras ao mesmo tempo (NTFS Oficial, patches 0011 e 0012). Ver lista_pasta.h.
+  */
+ #include <errno.h>
+ #include <stdint.h>
+@@ -12,13 +12,17 @@
+ 
+ #define BITS_DA_POSICAO 40
+ #define POSICAO(p) ((size_t)((p) & (((off_t)1 << BITS_DA_POSICAO) - 1)))
++#define FIM (((size_t)1 << BITS_DA_POSICAO) - 1)	/* posição do último nome: não há mais nada, sem consultar a lista */
+ #define NUMERO(p) ((uint32_t)((p) >> BITS_DA_POSICAO))
+ #define NUMERO_MAXIMO ((1U << 22) - 1)	/* a posição fica positiva em 64 bits */
+ 
++/* Onde fica `off` em cada nome entregue ao kext (struct fuse_dirent: ino e off de 64 bits, nessa ordem). */
++#define OFF_NO_NOME 8
++
+ struct lista {
+ 	struct lista *proxima;
+ 	uint32_t numero;
+-	char *buf;		/* NULL depois de entregue até o fim */
++	char *buf;
+ 	size_t bytes, capacidade;
+ 	size_t *inicios;	/* onde começa cada nome em buf */
+ 	size_t nomes, capacidade_nomes;
+@@ -36,20 +40,13 @@
+ 	return ((off_t)numero << BITS_DA_POSICAO) | (off_t)posicao;
+ }
+ 
+-static void soltar_nomes(struct lista *a)
+-{
+-	free(a->buf);
+-	free(a->inicios);
+-	a->buf = NULL;
+-	a->inicios = NULL;
+-}
+-
+ static void apagar(struct lista **onde)
+ {
+ 	struct lista *a = *onde;
+ 
+ 	*onde = a->proxima;
+-	soltar_nomes(a);
++	free(a->buf);
++	free(a->inicios);
+ 	free(a);
+ }
+ 
+@@ -104,15 +101,16 @@
+ 	struct lista *a;
+ 	size_t posicao = POSICAO(pos), i, inicio, fim;
+ 
+-	if (pos <= 0 || !(a = achar(l, NUMERO(pos))))
++	if (pos <= 0)
+ 		return LISTA_PASTA_MONTAR;
+-	if (posicao >= a->bytes) {
+-		/* leitura terminada: só o tamanho fica, para o macOS que pede o fim mais de uma vez */
+-		soltar_nomes(a);
++	a = achar(l, NUMERO(pos));
++	if (posicao == FIM || (a && posicao >= a->bytes)) {
++		if (a)
++			apagar(&l->primeira);	/* o achar a pôs na frente */
+ 		return LISTA_PASTA_FIM;
+ 	}
+-	if (!a->buf)
+-		return LISTA_PASTA_MONTAR;	/* voltou para o meio depois de terminar */
++	if (!a)
++		return LISTA_PASTA_MONTAR;
+ 
+ 	i = nome_em(a, posicao);
+ 	if (i == a->nomes)
+@@ -128,6 +126,11 @@
+ 	/* Nem um nome coube (o resto do buffer de quem pediu é pequeno): vazio, e ele volta nesta posição. */
+ 	if (fim == inicio)
+ 		return LISTA_PASTA_FIM;
++	if (fim == a->bytes) {
++		off_t marca = juntar(a->numero, FIM);
++
++		memcpy(a->buf + a->inicios[a->nomes - 1] + OFF_NO_NOME, &marca, sizeof(marca));
++	}
+ 	*trecho = a->buf + inicio;
+ 	*bytes = fim - inicio;
+ 	return LISTA_PASTA_TRECHO;
+@@ -138,9 +141,9 @@
+ 	struct lista *a, **p;
+ 	int guardadas = 0;
+ 
+-	/* Saem as terminadas, a que vai ser refeita e as que passam do máximo. */
++	/* Saem a que vai ser refeita e as que passam do máximo. */
+ 	for (p = &l->primeira; *p; )
+-		if (!(*p)->buf || (pos > 0 && (*p)->numero == NUMERO(pos)) || ++guardadas >= LISTA_PASTA_MAXIMO)
++		if ((pos > 0 && (*p)->numero == NUMERO(pos)) || ++guardadas >= LISTA_PASTA_MAXIMO)
+ 			apagar(p);
+ 		else
+ 			p = &(*p)->proxima;
+@@ -153,7 +156,8 @@
+ 	a->buf = malloc(a->capacidade);
+ 	a->inicios = malloc(a->capacidade_nomes * sizeof(*a->inicios));
+ 	if (!a->buf || !a->inicios) {
+-		soltar_nomes(a);
++		free(a->buf);
++		free(a->inicios);
+ 		free(a);
+ 		errno = ENOMEM;
+ 		return -1;
+--- a/ntfs-3g/src/lista_pasta.h
++++ b/ntfs-3g/src/lista_pasta.h
+@@ -1,12 +1,13 @@
+ /*
+- * Lista de uma pasta aberta, para várias leituras ao mesmo tempo (NTFS Oficial, patch 0011).
++ * Lista de uma pasta aberta, para várias leituras ao mesmo tempo (NTFS Oficial, patches 0011 e 0012).
+  *
+  * O kext tem um só descritor de leitura por pasta: todos os programas que listam a mesma pasta chegam ao driver com o
+  * mesmo fi->fh. O NTFS-3G guardava ali uma lista só e apagava cada pedaço depois de entregar, sem olhar a posição
+  * pedida: com duas leituras ao mesmo tempo, cada uma ficava com parte dos nomes.
+  *
+  * Aqui cada leitura que começa do zero (posição 0) ganha a sua lista, com um número. A posição devolvida ao kernel em
+- * cada nome é (número da lista << 40) | posição do próximo nome, e o pedido seguinte diz de qual lista e de onde.
++ * cada nome é (número da lista << 40) | posição do próximo nome, e o pedido seguinte diz de qual lista e de onde. No
++ * último nome a posição é uma marca de fim: quem a pede de novo recebe vazio, mesmo que a lista já tenha saído.
+  *
+  * Sem trava: o driver atende o FUSE numa thread só (fuse_session_loop).
+  */

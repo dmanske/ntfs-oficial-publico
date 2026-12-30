@@ -1,6 +1,6 @@
 # Pasta com lista incompleta quando dois programas a leem juntos (30/12/2026)
 
-**Situação:** corrigido no código (patch `driver/patches/0011-listas-ao-mesmo-tempo.patch`) e provado em imagem de disco. **Instalado na 0.2.7** no Mac Pro em 30/12/2026 e conferido nos HDs. O kext não muda (0.1.3).
+**Situação:** corrigido no código (patch `driver/patches/0011-listas-ao-mesmo-tempo.patch`) e provado em imagem de disco. **Instalado na 0.2.7** no Mac Pro em 30/12/2026 e conferido nos HDs. A **1.0.0** (patch 0012), instalada no mesmo dia, fecha o caso do nome repetido; a mesma contagem nos HDs deu 137 e 106 em todas. O kext não muda (0.1.3).
 
 ## Sintoma
 
@@ -40,8 +40,11 @@ saiu é refeita se pedirem, sempre no começo de um nome. Lista entregue até o 
 0.2.7 instalada, os três volumes NTFS remontados. 6 processos listando a mesma pasta ao mesmo tempo, 150 listagens de cada: `DADOS 2 1TB/Filmes` 137 em
 todas; `DADOS 1 1TB/Filmes 2` 106 em todas.
 
-## Falta
+## Nome repetido no fim (1.0.0, patch 0012)
 
-- Ver as duas pastas na tela do FinderX.
-- Instalar a 0.2.7 nos outros Macs e publicar a Release.
-- Pasta que muda enquanto dois programas a leem: ainda pode repetir um ou alguns nomes no fim da lista (achado na revisão, provado em teste isolado).
+- **Cenário:** A recebe todos os nomes; um arquivo é criado; B começa a listar, o que apagava a lista terminada de A; A pede o fim de novo. O driver
+  refazia a lista pela posição em bytes e entregava o último nome outra vez.
+- **Correção:** o último nome leva a posição `(número << 40) | (2^40 - 1)`, uma marca de fim. Quem a pede recebe vazio, mesmo sem a lista. A lista
+  terminada é apagada inteira.
+- **Prova:** caso 10 de `teste_lista_pasta.c`: falha com o patch 0011 sozinho, passa com o 0012. Na imagem de disco, 5 programas lendo com arquivos
+  nascendo e sumindo: 0 nomes repetidos na 1.0.0 (48.858 listagens) e também na 0.2.7 (47.641): ali o defeito não chegou a aparecer.

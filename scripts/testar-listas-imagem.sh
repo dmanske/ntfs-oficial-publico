@@ -1,5 +1,5 @@
 #!/bin/bash
-# Lista a mesma pasta com vários programas ao mesmo tempo (patch 0011), numa imagem de disco. Não toca em disco de verdade.
+# Lista a mesma pasta com vários programas ao mesmo tempo (patches 0011 e 0012), numa imagem de disco. Não toca em disco de verdade.
 #   bash scripts/testar-listas-imagem.sh                    driver de build/out/bin (o recém-compilado)
 #   bash scripts/testar-listas-imagem.sh <outro driver>     ex.: o instalado, para comparar
 # Precisa do kext instalado e carregado. Menos de 1 min.
@@ -38,6 +38,28 @@ for m in readdir bulk; do
     caso "${m}: 3 programas, 3.000 itens" "${PONTO}/muitos" 3000 3 5 ${m}
     caso "${m}: 2 programas, pasta vazia" "${PONTO}/vazia" 0 2 20 ${m}
 done
+echo "   5 programas, 138 itens, com arquivos nascendo e sumindo (patch 0012)"
+python3 -I - "${PONTO}/filmes" <<'PY' || FALHOU=1
+import multiprocessing as m, os, sys, time
+pasta = sys.argv[1]; fixos = set(os.listdir(pasta)); fim = time.time() + 12
+def mudar():
+    i = 0
+    while time.time() < fim:
+        i += 1; nome = f"{pasta}/{'0' if i % 2 else 'z'} novo {i % 7}.part"
+        open(nome, "w").close(); time.sleep(0.001); os.remove(nome)
+def ler(saida):
+    vezes = repetidas = faltando = 0
+    while time.time() < fim:
+        nomes = os.listdir(pasta); vezes += 1
+        repetidas += len(nomes) != len(set(nomes)); faltando += not fixos <= set(nomes)
+    saida.put((vezes, repetidas, faltando))
+m.set_start_method("fork"); saida = m.Queue()
+ps = [m.Process(target=mudar, daemon=True)] + [m.Process(target=ler, args=(saida,), daemon=True) for _ in range(5)]
+[p.start() for p in ps]; r = [saida.get(timeout=30) for _ in range(5)]; [p.join() for p in ps]
+v, rep, falta = map(sum, zip(*r))
+print(f"      {v} listagens: {rep} com nome repetido, {falta} com nome faltando")
+sys.exit(bool(rep or falta or any(p.exitcode for p in ps)))
+PY
 echo "   1 programa, 3.000 itens, 10 vezes:"; time "${T}/listar" "${PONTO}/muitos" 3000 1 10 readdir || FALHOU=1
 echo "   apagar a pasta de 3.000 com outro programa listando"
 ( while [ -d "${PONTO}/muitos" ]; do ls -f "${PONTO}/muitos" > /dev/null 2>&1 || true; done ) & OUTRO=$!
@@ -45,5 +67,5 @@ rm -rf "${PONTO}/muitos" || { echo "      FALHOU: rm"; FALHOU=1; kill ${OUTRO} 2
 wait ${OUTRO} || true
 [ -d "${PONTO}/muitos" ] && FALHOU=1 || echo "      apagada"
 umount "${PONTO}"; sleep 1
-"${SAIDA}/bin/ntfsfix" -n "${PART}" | tail -2
+"${SAIDA}/bin/ntfsfix" -n "${PART}" | tail -2 || { echo "FALHOU: ntfsfix"; FALHOU=1; }
 [ ${FALHOU} = 0 ] && echo "OK: todas as listagens completas" || { echo "FALHOU: houve listagem incompleta"; exit 1; }

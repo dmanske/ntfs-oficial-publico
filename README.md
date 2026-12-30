@@ -66,6 +66,7 @@ Detalhes em [`docs/ARQUITETURA.md`](docs/ARQUITETURA.md) e [`docs/modulos/`](doc
 
 | Versão | Data | O que mudou |
 |---|---|---|
+| 1.0.0 | 30/12/2026 | Lista de pasta corrigida por inteiro: além do que a 0.2.7 corrigiu, não repete mais um nome no fim quando a pasta muda durante a leitura. Extensão de kernel sem mudança |
 | 0.2.7 | 30/12/2026 | Correção: pasta lida por dois programas ao mesmo tempo aparecia com arquivos faltando ou repetidos (os arquivos sempre estiveram no disco). O defeito vinha do NTFS-3G. Agora cada leitura tem a sua lista |
 | 0.2.6 | 14/12/2026 | Leitura mais rápida de arquivos grandes: o driver lê o pedaço seguinte antes de ele ser pedido |
 | 0.2.5 | 09/12/2026 | Download grande (torrent) gravando num disco NTFS podia travar o programa e até o Mac inteiro: o macOS juntava GBs na memória e despejava de uma vez. Agora o disco é montado síncrono e o driver tem um cache próprio, que grava a cada segundo e nunca acumula mais de 128 MiB. Num teste, o download simulado passou de 55 para 170 MB/s e nenhuma gravação ficou presa. A extensão de kernel não muda (0.1.3) |
