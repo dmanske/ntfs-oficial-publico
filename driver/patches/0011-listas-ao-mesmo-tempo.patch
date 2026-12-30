@@ -1,0 +1,578 @@
+--- a/ntfs-3g/src/Makefile.am
++++ b/ntfs-3g/src/Makefile.am
+@@ -45,7 +45,7 @@
+ 	$(FUSE_CFLAGS) 			\
+ 	-I$(top_srcdir)/include/ntfs-3g	\
+ 	$(PLUGIN_CFLAGS)
+-lowntfs_3g_SOURCES  = lowntfs-3g.c ntfs-3g_common.c
++lowntfs_3g_SOURCES  = lowntfs-3g.c ntfs-3g_common.c lista_pasta.c lista_pasta.h
+ 
+ ntfs_3g_probe_LDADD 	= $(top_builddir)/libntfs-3g/libntfs-3g.la
+ if REALLYSTATIC
+--- a/ntfs-3g/src/lista_pasta.c
++++ b/ntfs-3g/src/lista_pasta.c
+@@ -0,0 +1,205 @@
++/*
++ * Lista de uma pasta aberta, para várias leituras ao mesmo tempo (NTFS Oficial, patch 0011). Ver lista_pasta.h.
++ */
++#include <errno.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include <fuse_lowlevel.h>
++
++#include "lista_pasta.h"
++
++#define BITS_DA_POSICAO 40
++#define POSICAO(p) ((size_t)((p) & (((off_t)1 << BITS_DA_POSICAO) - 1)))
++#define NUMERO(p) ((uint32_t)((p) >> BITS_DA_POSICAO))
++#define NUMERO_MAXIMO ((1U << 22) - 1)	/* a posição fica positiva em 64 bits */
++
++struct lista {
++	struct lista *proxima;
++	uint32_t numero;
++	char *buf;		/* NULL depois de entregue até o fim */
++	size_t bytes, capacidade;
++	size_t *inicios;	/* onde começa cada nome em buf */
++	size_t nomes, capacidade_nomes;
++};
++
++struct lista_pasta {
++	struct lista *primeira;	/* a usada por último vem primeiro */
++};
++
++/* Único no driver inteiro: uma posição antiga nunca cai na lista de outra leitura, nem se a pasta foi reaberta. */
++static uint32_t ultimo_numero;
++
++static off_t juntar(uint32_t numero, size_t posicao)
++{
++	return ((off_t)numero << BITS_DA_POSICAO) | (off_t)posicao;
++}
++
++static void soltar_nomes(struct lista *a)
++{
++	free(a->buf);
++	free(a->inicios);
++	a->buf = NULL;
++	a->inicios = NULL;
++}
++
++static void apagar(struct lista **onde)
++{
++	struct lista *a = *onde;
++
++	*onde = a->proxima;
++	soltar_nomes(a);
++	free(a);
++}
++
++struct lista_pasta *lista_pasta_criar(void)
++{
++	return calloc(1, sizeof(struct lista_pasta));
++}
++
++void lista_pasta_destruir(struct lista_pasta *l)
++{
++	if (!l)
++		return;
++	while (l->primeira)
++		apagar(&l->primeira);
++	free(l);
++}
++
++/* Acha a lista e a põe na frente. */
++static struct lista *achar(struct lista_pasta *l, uint32_t numero)
++{
++	struct lista **p, *a;
++
++	for (p = &l->primeira; (a = *p); p = &a->proxima)
++		if (a->numero == numero) {
++			*p = a->proxima;
++			a->proxima = l->primeira;
++			l->primeira = a;
++			return a;
++		}
++	return NULL;
++}
++
++/* O primeiro nome que começa em `posicao` ou depois. */
++static size_t nome_em(const struct lista *a, size_t posicao)
++{
++	size_t de = 0, ate = a->nomes;
++
++	while (de < ate) {
++		size_t meio = de + (ate - de) / 2;
++
++		if (a->inicios[meio] < posicao)
++			de = meio + 1;
++		else
++			ate = meio;
++	}
++	return de;
++}
++
++enum lista_pasta_resposta lista_pasta_pegar(struct lista_pasta *l, off_t pos, size_t tamanho,
++			const char **trecho, size_t *bytes)
++{
++	struct lista *a;
++	size_t posicao = POSICAO(pos), i, inicio, fim;
++
++	if (pos <= 0 || !(a = achar(l, NUMERO(pos))))
++		return LISTA_PASTA_MONTAR;
++	if (posicao >= a->bytes) {
++		/* leitura terminada: só o tamanho fica, para o macOS que pede o fim mais de uma vez */
++		soltar_nomes(a);
++		return LISTA_PASTA_FIM;
++	}
++	if (!a->buf)
++		return LISTA_PASTA_MONTAR;	/* voltou para o meio depois de terminar */
++
++	i = nome_em(a, posicao);
++	if (i == a->nomes)
++		return LISTA_PASTA_FIM;
++	inicio = fim = a->inicios[i];
++	while (i < a->nomes) {
++		size_t proximo = (++i < a->nomes) ? a->inicios[i] : a->bytes;
++
++		if (proximo - inicio > tamanho)
++			break;
++		fim = proximo;
++	}
++	/* Nem um nome coube (o resto do buffer de quem pediu é pequeno): vazio, e ele volta nesta posição. */
++	if (fim == inicio)
++		return LISTA_PASTA_FIM;
++	*trecho = a->buf + inicio;
++	*bytes = fim - inicio;
++	return LISTA_PASTA_TRECHO;
++}
++
++off_t lista_pasta_comecar(struct lista_pasta *l, off_t pos)
++{
++	struct lista *a, **p;
++	int guardadas = 0;
++
++	/* Saem as terminadas, a que vai ser refeita e as que passam do máximo. */
++	for (p = &l->primeira; *p; )
++		if (!(*p)->buf || (pos > 0 && (*p)->numero == NUMERO(pos)) || ++guardadas >= LISTA_PASTA_MAXIMO)
++			apagar(p);
++		else
++			p = &(*p)->proxima;
++
++	a = calloc(1, sizeof(*a));
++	if (!a)
++		return -1;
++	a->capacidade = 16384;
++	a->capacidade_nomes = 128;
++	a->buf = malloc(a->capacidade);
++	a->inicios = malloc(a->capacidade_nomes * sizeof(*a->inicios));
++	if (!a->buf || !a->inicios) {
++		soltar_nomes(a);
++		free(a);
++		errno = ENOMEM;
++		return -1;
++	}
++	if (pos > 0) {
++		a->numero = NUMERO(pos);
++	} else {
++		ultimo_numero = ultimo_numero >= NUMERO_MAXIMO ? 1 : ultimo_numero + 1;
++		a->numero = ultimo_numero;
++	}
++	a->proxima = l->primeira;
++	l->primeira = a;
++	return pos > 0 ? pos : juntar(a->numero, 0);
++}
++
++int lista_pasta_item(struct lista_pasta *l, const char *nome, const struct stat *st)
++{
++	struct lista *a = l->primeira;
++	size_t n = fuse_add_direntry(NULL, NULL, 0, nome, NULL, 0);
++	void *novo;
++
++	if (a->bytes + n > a->capacidade) {
++		size_t c = a->capacidade * 2;
++
++		novo = realloc(a->buf, c);
++		if (!novo)
++			return -1;
++		a->buf = novo;
++		a->capacidade = c;
++	}
++	if (a->nomes == a->capacidade_nomes) {
++		size_t c = a->capacidade_nomes * 2;
++
++		novo = realloc(a->inicios, c * sizeof(*a->inicios));
++		if (!novo)
++			return -1;
++		a->inicios = novo;
++		a->capacidade_nomes = c;
++	}
++	fuse_add_direntry(NULL, a->buf + a->bytes, n, nome, st, juntar(a->numero, a->bytes + n));
++	a->inicios[a->nomes++] = a->bytes;
++	a->bytes += n;
++	return 0;
++}
++
++void lista_pasta_cancelar(struct lista_pasta *l)
++{
++	apagar(&l->primeira);
++}
+--- a/ntfs-3g/src/lista_pasta.h
++++ b/ntfs-3g/src/lista_pasta.h
+@@ -0,0 +1,44 @@
++/*
++ * Lista de uma pasta aberta, para várias leituras ao mesmo tempo (NTFS Oficial, patch 0011).
++ *
++ * O kext tem um só descritor de leitura por pasta: todos os programas que listam a mesma pasta chegam ao driver com o
++ * mesmo fi->fh. O NTFS-3G guardava ali uma lista só e apagava cada pedaço depois de entregar, sem olhar a posição
++ * pedida: com duas leituras ao mesmo tempo, cada uma ficava com parte dos nomes.
++ *
++ * Aqui cada leitura que começa do zero (posição 0) ganha a sua lista, com um número. A posição devolvida ao kernel em
++ * cada nome é (número da lista << 40) | posição do próximo nome, e o pedido seguinte diz de qual lista e de onde.
++ *
++ * Sem trava: o driver atende o FUSE numa thread só (fuse_session_loop).
++ */
++#ifndef LISTA_PASTA_H
++#define LISTA_PASTA_H
++
++#include <sys/types.h>
++#include <sys/stat.h>
++
++/* Listas não terminadas guardadas por pasta aberta; passou disso, sai a usada há mais tempo (e é refeita se pedirem). */
++#define LISTA_PASTA_MAXIMO 16
++
++struct lista_pasta;
++
++enum lista_pasta_resposta {
++	LISTA_PASTA_TRECHO,	/* *trecho e *bytes têm o que entregar */
++	LISTA_PASTA_FIM,	/* nada a entregar: responder vazio */
++	LISTA_PASTA_MONTAR	/* montar a lista (comecar, item...) e pedir de novo */
++};
++
++struct lista_pasta *lista_pasta_criar(void);
++void lista_pasta_destruir(struct lista_pasta *l);
++
++/* O trecho a partir de `pos`, só com nomes inteiros, até `tamanho` bytes. */
++enum lista_pasta_resposta lista_pasta_pegar(struct lista_pasta *l, off_t pos, size_t tamanho,
++			const char **trecho, size_t *bytes);
++
++/* Começa a lista pedida por `pos` (0 = lista nova) e devolve a posição para o próximo lista_pasta_pegar; -1 = errno. */
++off_t lista_pasta_comecar(struct lista_pasta *l, off_t pos);
++/* Acrescenta um nome à lista começada. 0 ou -1 (errno). */
++int lista_pasta_item(struct lista_pasta *l, const char *nome, const struct stat *st);
++/* Desiste da lista começada (erro ao ler a pasta). */
++void lista_pasta_cancelar(struct lista_pasta *l);
++
++#endif
+--- a/ntfs-3g/src/lowntfs-3g.c
++++ b/ntfs-3g/src/lowntfs-3g.c
+@@ -112,6 +112,7 @@
+ #include "plugin.h"
+ 
+ #include "ntfs-3g_common.h"
++#include "lista_pasta.h"
+ 
+ /*
+  *	The following permission checking modes are governed by
+@@ -192,23 +193,12 @@
+ 	FSTYPE_FUSEBLK
+ } fuse_fstype;
+ 
+-typedef struct fill_item {
+-	struct fill_item *next;
+-	size_t bufsize;
+-	size_t off;
+-	char buf[0];
+-} ntfs_fuse_fill_item_t;
+-
+ typedef struct fill_context {
+-	struct fill_item *first;
+-	struct fill_item *last;
++	struct lista_pasta *listas;	/* uma por leitura em andamento (lista_pasta.h) */
+ #ifndef DISABLE_PLUGINS
+ 	u64 fh;
+ #endif /* DISABLE_PLUGINS */
+-	off_t off;
+-	fuse_req_t req;
+ 	fuse_ino_t ino;
+-	BOOL filled;
+ } ntfs_fuse_fill_context_t;
+ 
+ struct open_file {
+@@ -1275,9 +1265,6 @@
+ 	char *filename = NULL;
+ 	int ret = 0;
+ 	int filenamelen = -1;
+-	size_t sz;
+-	ntfs_fuse_fill_item_t *current;
+-	ntfs_fuse_fill_item_t *newone;
+ 
+ 	if (name_type == FILE_NAME_DOS)
+ 		return 0;
+@@ -1371,41 +1358,9 @@
+ 		}
+ #endif /* defined(__APPLE__) || defined(__DARWIN__), ... */
+ 	
+-		current = fill_ctx->last;
+-		sz = fuse_add_direntry(fill_ctx->req,
+-				&current->buf[current->off],
+-				current->bufsize - current->off,
+-				filename, &st, current->off + fill_ctx->off);
+-		if (!sz || ((current->off + sz) > current->bufsize)) {
+-			newone = (ntfs_fuse_fill_item_t*)ntfs_malloc
+-				(sizeof(ntfs_fuse_fill_item_t)
+-				     + current->bufsize);
+-			if (newone) {
+-				newone->off = 0;
+-				newone->bufsize = current->bufsize;
+-				newone->next = (ntfs_fuse_fill_item_t*)NULL;
+-				current->next = newone;
+-				fill_ctx->last = newone;
+-				fill_ctx->off += current->off;
+-				current = newone;
+-				sz = fuse_add_direntry(fill_ctx->req,
+-					current->buf,
+-					current->bufsize - current->off,
+-					filename, &st, fill_ctx->off);
+-				if (!sz) {
+-					errno = EIO;
+-					ntfs_log_error("Could not add a"
+-						" directory entry (inode %lld)\n",
+-						(unsigned long long)MREF(mref));
+-				}
+-			} else {
+-				sz = 0;
+-				errno = ENOMEM;
+-			}
+-		}
+-		if (sz) {
+-			current->off += sz;
+-		} else {
++		if (lista_pasta_item(fill_ctx->listas, filename, &st)) {
++			ntfs_log_perror("Could not add a directory entry (inode %lld)",
++				(unsigned long long)MREF(mref));
+ 			ret = -1;
+ 		}
+ 	}
+@@ -1454,12 +1409,12 @@
+ 				ntfs_malloc(sizeof(ntfs_fuse_fill_context_t));
+ 			if (!fill)
+ 				res = -errno;
+-			else {
+-				fill->first = fill->last
+-					= (ntfs_fuse_fill_item_t*)NULL;
+-				fill->filled = FALSE;
++			else if (!(fill->listas = lista_pasta_criar())) {
++				res = -ENOMEM;
++				free(fill);
++				fill = (ntfs_fuse_fill_context_t*)NULL;
++			} else {
+ 				fill->ino = ino;
+-				fill->off = 0;
+ #ifndef DISABLE_PLUGINS
+ 				fill->fh = fi->fh;
+ #endif /* DISABLE_PLUGINS */
+@@ -1484,19 +1439,12 @@
+ 	ntfs_inode *ni;
+ #endif /* DISABLE_PLUGINS */
+ 	ntfs_fuse_fill_context_t *fill;
+-	ntfs_fuse_fill_item_t *current;
+ 	int res;
+ 
+ 	res = 0;
+ 	fill = (ntfs_fuse_fill_context_t*)(long)fi->fh;
+ 	if (fill && (fill->ino == ino)) {
+-			/* make sure to clear results */
+-		current = fill->first;
+-		while (current) {
+-			current = current->next;
+-			free(fill->first);
+-			fill->first = current;
+-		}
++		lista_pasta_destruir(fill->listas);
+ #ifndef DISABLE_PLUGINS
+ 		if (fill->fh) {
+ 			const plugin_operations_t *ops;
+@@ -1522,121 +1470,83 @@
+ 	fuse_reply_err(req, -res);
+ }
+ 
+-static void ntfs_fuse_readdir(fuse_req_t req, fuse_ino_t ino, size_t size,
+-			off_t off __attribute__((unused)),
++/* Lê a pasta inteira para a lista começada em fill->listas. 0 ou -errno. */
++static int ntfs_fuse_montar_lista(ntfs_fuse_fill_context_t *fill,
++			fuse_ino_t ino,
+ 			struct fuse_file_info *fi __attribute__((unused)))
+ {
+ #ifndef DISABLE_PLUGINS
+ 	struct fuse_file_info ufi;
+ #endif /* DISABLE_PLUGINS */
+-	ntfs_fuse_fill_item_t *first;
+-	ntfs_fuse_fill_item_t *current;
+-	ntfs_fuse_fill_context_t *fill;
+ 	ntfs_inode *ni;
+ 	s64 pos = 0;
+ 	int err = 0;
+ 
+-	fill = (ntfs_fuse_fill_context_t*)(long)fi->fh;
+-	if (fill && (fill->ino == ino)) {
+-		if (fill->filled && !off) {
+-			/* Rewinding : make sure to clear existing results */   
+-			current = fill->first;
+-			while (current) {
+-				current = current->next;
+-				free(fill->first);
+-				fill->first = current;
+-			}
+-			fill->filled = FALSE;
+-		}
+-		if (!fill->filled) {
+-				/* initial call : build the full list */
+-			current = (ntfs_fuse_fill_item_t*)NULL;
+-			first = (ntfs_fuse_fill_item_t*)ntfs_malloc
+-				(sizeof(ntfs_fuse_fill_item_t) + size);
+-			if (first) {
+-				first->bufsize = size;
+-				first->off = 0;
+-				first->next = (ntfs_fuse_fill_item_t*)NULL;
+-				fill->req = req;
+-				fill->first = first;
+-				fill->last = first;
+-				fill->off = 0;
+-				ni = ntfs_inode_open(ctx->vol,INODE(ino));
+-				if (!ni)
+-					err = -errno;
+-				else {
+-					if (ni->flags
+-						& FILE_ATTR_REPARSE_POINT) {
++	ni = ntfs_inode_open(ctx->vol,INODE(ino));
++	if (!ni)
++		return -errno;
++	if (ni->flags & FILE_ATTR_REPARSE_POINT) {
+ #ifndef DISABLE_PLUGINS
+-						const plugin_operations_t *ops;
+-						REPARSE_POINT *reparse;
++		const plugin_operations_t *ops;
++		REPARSE_POINT *reparse;
+ 
+-						memcpy(&ufi, fi, sizeof(ufi));
+-						ufi.fh = fill->fh;
+-						err = CALL_REPARSE_PLUGIN(ni,
+-							readdir, &pos, fill,
+-							(ntfs_filldir_t)
+-							ntfs_fuse_filler, &ufi);
++		memcpy(&ufi, fi, sizeof(ufi));
++		ufi.fh = fill->fh;
++		err = CALL_REPARSE_PLUGIN(ni, readdir, &pos, fill,
++				(ntfs_filldir_t)ntfs_fuse_filler, &ufi);
+ #else /* DISABLE_PLUGINS */
+-						err = -EOPNOTSUPP;
++		err = -EOPNOTSUPP;
+ #endif /* DISABLE_PLUGINS */
+-					} else {
+-						if (ntfs_readdir(ni, &pos, fill,
+-							(ntfs_filldir_t)
+-							ntfs_fuse_filler))
+-							err = -errno;
+-					}
+-					fill->filled = TRUE;
+-					ntfs_fuse_update_times(ni,
+-						NTFS_UPDATE_ATIME);
+-					if (ntfs_inode_close(ni))
+-						set_fuse_error(&err);
+-				}
+-				if (!err) {
+-					off_t loc = 0;
+-				/*
+-				 * In some circumstances, the queue gets
+-				 * reinitialized by releasedir() + opendir(),
+-				 * apparently always on end of partial buffer.
+-				 * Files may be missing or duplicated.
+-				 */
+-					while (first
+-					    && ((loc < off) || !first->off)) {
+-						loc += first->off;
+-						fill->first = first->next;
+-						free(first);
+-						first = fill->first;
+-					}
+-					current = first;
+-				}
+-			} else
+-				err = -errno;
+-		} else {
+-			/* subsequent call : return next non-empty buffer */
+-			current = fill->first;
+-			while (current && !current->off) {
+-				current = current->next;
+-				free(fill->first);
+-				fill->first = current;
+-			}
+-		}
+-		if (!err) {
+-			if (current) {
+-				fuse_reply_buf(req, current->buf, current->off);
+-				fill->first = current->next;
+-				free(current);
+-			} else {
+-				fuse_reply_buf(req, (char*)NULL, 0);
+-				/* reply sent, now must exit with no error */
+-			}
+-		}
+ 	} else {
+-		errno = EIO;
+-		err = -errno;
++		if (ntfs_readdir(ni, &pos, fill,
++				(ntfs_filldir_t)ntfs_fuse_filler))
++			err = -errno;
++	}
++	ntfs_fuse_update_times(ni, NTFS_UPDATE_ATIME);
++	if (ntfs_inode_close(ni))
++		set_fuse_error(&err);
++	return err;
++}
++
++/*
++ * O mesmo fi->fh serve a todas as leituras desta pasta ao mesmo tempo: a
++ * posição pedida (off) diz de qual lista e de onde (lista_pasta.h).
++ */
++static void ntfs_fuse_readdir(fuse_req_t req, fuse_ino_t ino, size_t size,
++			off_t off, struct fuse_file_info *fi)
++{
++	ntfs_fuse_fill_context_t *fill;
++	enum lista_pasta_resposta r;
++	const char *trecho = (const char*)NULL;
++	size_t bytes = 0;
++	int err;
++
++	fill = (ntfs_fuse_fill_context_t*)(long)fi->fh;
++	if (!fill || (fill->ino != ino)) {
+ 		ntfs_log_error("Uninitialized fuse_readdir()\n");
++		fuse_reply_err(req, EIO);
++		return;
+ 	}
+-	if (err)
+-		fuse_reply_err(req, -err);
++	r = lista_pasta_pegar(fill->listas, off, size, &trecho, &bytes);
++	if (r == LISTA_PASTA_MONTAR) {
++		off = lista_pasta_comecar(fill->listas, off);
++		if (off < 0) {
++			fuse_reply_err(req, ENOMEM);
++			return;
++		}
++		err = ntfs_fuse_montar_lista(fill, ino, fi);
++		if (err) {
++			lista_pasta_cancelar(fill->listas);
++			fuse_reply_err(req, -err);
++			return;
++		}
++		r = lista_pasta_pegar(fill->listas, off, size, &trecho,
++				&bytes);
++	}
++	if (r == LISTA_PASTA_TRECHO)
++		fuse_reply_buf(req, trecho, bytes);
++	else
++		fuse_reply_buf(req, (char*)NULL, 0);
+ }
+ 
+ static void ntfs_fuse_open(fuse_req_t req, fuse_ino_t ino,
