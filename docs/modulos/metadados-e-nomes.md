@@ -41,10 +41,17 @@ mas o arquivo abre normalmente.
   e 0x10004d548); um nome vai e volta igual.
 - Vale para nomes de arquivo e pasta (lookup, criar, renomear, apagar, listar). Não vale para destino de link
   simbólico, nomes de xattr nem o rótulo.
+- Num nome **novo**, U+F001 a U+F027 que já vêm no nome ficam como estão, como faz o macOS (patch 0018; antes viravam `:` e parecidos no disco).
 - `.` e `..` nunca são trocados. Aplicada antes da checagem de `windows_names`.
 - Preferência `EnableSFMConversions` (padrão 1, como o Tuxera): o util passa `sfmconv` e não passa
   `windows_names`. Desligada: `nosfmconv,windows_names` (nomes com esses caracteres são recusados, como antes).
   No driver a opção vem desligada.
+
+## Nome acima de 255 bytes — `driver/patches/0019-nome-longo-abre.patch`
+
+O kext só aceita nomes de até 255 bytes; o NTFS vai a 255 letras, que em chinês são 765 bytes. Esses nomes aparecem como `<começo>~<código>.<extensão>`
+e funcionam assim (`src/nome_curto.c`). O código (FNV-1a de 32 bits, 8 dígitos) sai do nome gravado no disco, que não muda. Para achar o arquivo o driver
+percorre a pasta, só quando o nome tem essa forma e não existe no disco como está. Teste: `bash scripts/testar-nomes.sh`.
 
 ## Teste
 

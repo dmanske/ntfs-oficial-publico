@@ -1,0 +1,367 @@
+lowntfs-3g: names over 255 bytes are listed shortened, and can be opened (30/12/2026)
+
+Defect reported by XChikuX (github.com/XChikuX/ntfs-oficial-publico, patch 0009). Also: replacing a file whose name has 237 characters or more.
+See docs/correcoes/2026-12-30_nomes-longos-e-caracteres-especiais.md.
+
+--- a/ntfs-3g/src/Makefile.am
++++ b/ntfs-3g/src/Makefile.am
+@@ -45,7 +45,8 @@
+ 	$(FUSE_CFLAGS) 			\
+ 	-I$(top_srcdir)/include/ntfs-3g	\
+ 	$(PLUGIN_CFLAGS)
+-lowntfs_3g_SOURCES  = lowntfs-3g.c ntfs-3g_common.c lista_pasta.c lista_pasta.h
++lowntfs_3g_SOURCES  = lowntfs-3g.c ntfs-3g_common.c lista_pasta.c lista_pasta.h \
++	nome_curto.c nome_curto.h
+ 
+ ntfs_3g_probe_LDADD 	= $(top_builddir)/libntfs-3g/libntfs-3g.la
+ if REALLYSTATIC
+--- a/ntfs-3g/src/lowntfs-3g.c
++++ b/ntfs-3g/src/lowntfs-3g.c
+@@ -113,6 +113,7 @@
+ 
+ #include "ntfs-3g_common.h"
+ #include "lista_pasta.h"
++#include "nome_curto.h"
+ 
+ /*
+  *	The following permission checking modes are governed by
+@@ -384,11 +385,89 @@
+ }
+ 
+ /*
++ * ntfsoficial: look in an open folder for the file listed with this shortened name (see nome_curto.h). The whole
++ * folder is read, but only for names with that form that are not on disk as they are.
++ */
++struct procura_curto {
++	u32 codigo;
++	ntfschar *curto;	/* wanted, compared in UTF-16 (accents joined or not) */
++	int curto_len;
++	ntfschar *achado;	/* full name, as on disk */
++	int achado_len;
++	MFT_REF mref;
++};
++
++static int ntfs_fuse_item_curto(void *arg, const ntfschar *name,
++		const int name_len, const int name_type,
++		const s64 pos __attribute__((unused)), const MFT_REF mref,
++		const unsigned dt_type __attribute__((unused)))
++{
++	struct procura_curto *p = (struct procura_curto*)arg;
++	char *nome = (char*)NULL;
++	ntfschar *u = (ntfschar*)NULL;
++	int len;
++
++	if (p->achado || (name_type == FILE_NAME_DOS)
++	    || (nome_curto_codigo(name, name_len) != p->codigo))
++		return (0);
++	len = ntfs_ucstombs_name(name, name_len, &nome, 0);
++	if (len > NOME_CURTO_MAXIMO) {
++		nome_curto_fazer(nome, len, p->codigo);
++		len = ntfs_mbstoucs_name(nome, &u);
++		if ((len == p->curto_len)
++		    && !memcmp(u, p->curto, len * sizeof(ntfschar))) {
++			p->achado = (ntfschar*)ntfs_malloc(name_len
++						* sizeof(ntfschar));
++			if (p->achado) {
++				memcpy(p->achado, name,
++					name_len * sizeof(ntfschar));
++				p->achado_len = name_len;
++				p->mref = mref;
++			}
++		}
++		free(u);
++	}
++	free(nome);
++	return (0);
++}
++
++static u64 ntfs_fuse_achar_curto(ntfs_inode *dir_ni, const char *name,
++			ntfschar **uname, int *uname_len)
++{
++	struct procura_curto p;
++	s64 pos = 0;
++
++	memset(&p, 0, sizeof(p));
++	if (!nome_curto_ler(name, &p.codigo)) {
++		errno = ENOENT;
++		return ((u64)-1);
++	}
++	p.curto_len = ntfs_mbstoucs_name(name, &p.curto);
++	if (p.curto_len < 0)
++		return ((u64)-1);
++	if (ntfs_readdir(dir_ni, &pos, &p, ntfs_fuse_item_curto)
++	    && !p.achado) {
++		free(p.curto);
++		errno = EIO;
++		return ((u64)-1);
++	}
++	free(p.curto);
++	if (!p.achado) {
++		errno = ENOENT;
++		return ((u64)-1);
++	}
++	*uname = p.achado;
++	*uname_len = p.achado_len;
++	return (p.mref);
++}
++
++/*
+  * ntfsoficial: find a name given by the kext in an open folder. Returns the reference, or -1 (see errno). With uname,
+  * also gives the name as it is on disk, to be freed, which is what ntfs_delete() needs.
+  * A name with U+F001..U+F027 may be on disk with the character Windows forbids (written by Linux, or by us up to
+  * 1.0.1), which is how such a file is listed, or as it is (ntfs_mbstoucs_newname). The lookup cache is by Mac name and
+  * does not tell which: it is not used for them.
++ * A name over 255 bytes comes shortened, as it was listed.
+  */
+ static u64 ntfs_fuse_achar_nome(ntfs_inode *dir_ni, const char *name,
+ 			ntfschar **uname, int *uname_len)
+@@ -415,6 +494,11 @@
+ 			return ((u64)-1);
+ 		iref = ntfs_inode_lookup_by_name(dir_ni, u, len);
+ 	}
++	if ((iref == (u64)-1) && (errno == ENOENT)) {
++		free(u);
++		u = (ntfschar*)NULL;
++		iref = ntfs_fuse_achar_curto(dir_ni, name, &u, &len);
++	}
+ 	if (uname && (iref != (u64)-1)) {
+ 		*uname = u;
+ 		*uname_len = len;
+@@ -1392,17 +1476,13 @@
+ 		}
+ 	        
+ #if defined(__APPLE__) || defined(__DARWIN__)
+-		/* 
+-		 * Returning file names larger than MAXNAMLEN (255) bytes
+-		 * causes Darwin/Mac OS X to bug out and skip the entry. 
++		/*
++		 * The kext refuses the whole folder if a name is longer than
++		 * 255 bytes. ntfsoficial: shortened, not cut (nome_curto.h)
+ 		 */
+-		if (filenamelen > MAXNAMLEN) {
+-			ntfs_log_debug("Truncating %d byte filename to "
+-				       "%d bytes.\n", filenamelen, MAXNAMLEN);
+-			ntfs_log_debug("  before: '%s'\n", filename);
+-			memset(filename + MAXNAMLEN, 0, filenamelen - MAXNAMLEN);
+-			ntfs_log_debug("   after: '%s'\n", filename);
+-		}
++		if (filenamelen > NOME_CURTO_MAXIMO)
++			nome_curto_fazer(filename, filenamelen,
++					nome_curto_codigo(name, name_len));
+ #elif defined(__sun) && defined (__SVR4)
+ 		/*
+ 		 * Returning file names larger than MAXNAMELEN (256) bytes
+@@ -3114,6 +3194,7 @@
+ 	int ret, len;
+ 	char *tmp;
+ 	const char *ext = ".ntfs-3g-";
++	const char *base;
+ #if !KERNELPERMS | (POSIXACLS & !KERNELACLS)
+ 	ntfs_inode *newdir_ni;
+ 	struct SECURITY_CONTEXT security;
+@@ -3121,12 +3202,17 @@
+ 
+ 	ntfs_log_trace("Entering\n");
+         
+-	len = strlen(newname) + strlen(ext) + 10 + 1; /* wc(str(2^32)) + \0 */
++	/*
++	 * ntfsoficial: with the suffix, a name of 237 characters or more did not fit in the 255 of NTFS. Its length goes
++	 * in one byte: 256 failed, and 259 left the replaced file in the folder with a 3-letter name.
++	 */
++	base = (strlen(newname) > 200 ? "" : newname);
++	len = strlen(base) + strlen(ext) + 10 + 1; /* wc(str(2^32)) + \0 */
+ 	tmp = (char*)ntfs_malloc(len);
+ 	if (!tmp)
+ 		return -errno;
+         
+-	ret = snprintf(tmp, len, "%s%s%010d", newname, ext, ++ntfs_sequence);
++	ret = snprintf(tmp, len, "%s%s%010d", base, ext, ++ntfs_sequence);
+ 	if (ret != len - 1) {
+ 		ntfs_log_error("snprintf failed: %d != %d\n", ret, len - 1);
+ 		ret = -EOVERFLOW;
+@@ -3168,6 +3254,35 @@
+ }
+ 
+ /*
++ * ntfsoficial: the full name, in UTF-8 and to be freed, of the file listed in this folder with a shortened name; NULL
++ * if the name is not a shortened one.
++ */
++static char *ntfs_fuse_nome_inteiro(fuse_ino_t parent, const char *name)
++{
++	ntfschar *uname = (ntfschar*)NULL;
++	char *inteiro = (char*)NULL;
++	ntfs_inode *dir_ni;
++	u32 codigo;
++	int len;
++
++	if (!nome_curto_ler(name, &codigo))
++		return (inteiro);
++	dir_ni = ntfs_fuse_abrir_ino(parent);
++	if (dir_ni) {
++		if ((ntfs_fuse_achar_nome(dir_ni, name, &uname, &len)
++				!= (u64)-1)
++		    && (ntfs_ucstombs_name(uname, len, &inteiro, 0)
++				<= NOME_CURTO_MAXIMO)) {
++			free(inteiro);
++			inteiro = (char*)NULL;
++		}
++		free(uname);
++		ntfs_inode_close(dir_ni);
++	}
++	return (inteiro);
++}
++
++/*
+  * ntfsoficial: would this new name be, on disk, the one the file already has in this folder? It happens when another
+  * file has the forbidden character: ":" and U+F022 side by side, "a:b" renamed over "a<U+F022>b".
+  */
+@@ -3201,6 +3316,7 @@
+ 	fuse_ino_t ino;
+ 	fuse_ino_t xino;
+ 	ntfs_inode *ni;
++	char *inteiro = (char*)NULL;
+         
+ 	ntfs_log_debug("rename: old: '%s'  new: '%s'\n", name, newname);
+         
+@@ -3215,6 +3331,23 @@
+ 	}
+ 	/* Check whether target is present */
+ 	xino = ntfs_fuse_inode_lookup(newparent, newname);
++		/*
++		 * ntfsoficial: replacing a file listed with a shortened name, or moving it to another folder, keeps
++		 * its full name on disk
++		 */
++	if (xino != (fuse_ino_t)-1) {
++		inteiro = ntfs_fuse_nome_inteiro(newparent, newname);
++			/* not reachable by its full name (accents not joined on disk): the short one stays */
++		if (inteiro && (ntfs_fuse_inode_lookup(newparent, inteiro)
++				!= xino)) {
++			free(inteiro);
++			inteiro = (char*)NULL;
++		}
++	} else
++		if (!strcmp(name, newname))
++			inteiro = ntfs_fuse_nome_inteiro(parent, name);
++	if (inteiro)
++		newname = inteiro;
+ 	if (xino == ino) {
+ 			/*
+ 			 * ntfsoficial: two spellings of one name, or two hard
+@@ -3264,6 +3397,7 @@
+ 			ntfs_fuse_rm(req, newparent, newname, RM_ANY);
+ 	}
+ out:
++	free(inteiro);
+ 	if (ret)
+ 		fuse_reply_err(req, -ret);
+ 	else
+--- a/ntfs-3g/src/nome_curto.c
++++ b/ntfs-3g/src/nome_curto.c
+@@ -0,0 +1,79 @@
++/*
++ * Nome acima de 255 bytes, mostrado encurtado (NTFS Oficial, patch 0019). Ver nome_curto.h.
++ */
++#include "config.h"
++
++#include <stdio.h>
++#include <string.h>
++
++#include "nome_curto.h"
++#include "endians.h"
++
++#define SUFIXO 9		/* "~" e 8 dígitos hexadecimais */
++#define EXTENSAO_MAXIMA 32	/* em bytes, com o ponto; maior que isso não é extensão */
++/* O kext também aceita o nome com os acentos juntos (NFC), que é mais curto: até 3 vezes, no coreano. */
++#define CURTO_MINIMO (NOME_CURTO_MAXIMO / 4)
++
++/* FNV-1a de 32 bits */
++u32 nome_curto_codigo(const ntfschar *disco, int len)
++{
++	u32 h = 2166136261u;
++	u16 c;
++	int i;
++
++	for (i = 0; i < len; i++) {
++		c = le16_to_cpu(disco[i]);
++		h = (h ^ (c & 0xff)) * 16777619u;
++		h = (h ^ (c >> 8)) * 16777619u;
++	}
++	return h;
++}
++
++int nome_curto_fazer(char *nome, int len, u32 codigo)
++{
++	char sufixo[SUFIXO + 1];
++	const char *ponto;
++	int ext = 0, corte;
++
++	if (len <= NOME_CURTO_MAXIMO)
++		return len;
++	ponto = strrchr(nome, '.');
++	if (ponto && ponto != nome && ponto[1]
++	    && (nome + len - ponto) <= EXTENSAO_MAXIMA)
++		ext = nome + len - ponto;
++	corte = NOME_CURTO_MAXIMO - SUFIXO - ext;
++	while (corte > 0 && ((nome[corte] & 0xc0) == 0x80))	/* só no começo de uma letra */
++		corte--;
++	snprintf(sufixo, sizeof(sufixo), "~%08X", (unsigned int)codigo);
++	memmove(nome + corte + SUFIXO, nome + len - ext, ext);
++	memcpy(nome + corte, sufixo, SUFIXO);
++	nome[corte + SUFIXO + ext] = 0;
++	return corte + SUFIXO + ext;
++}
++
++BOOL nome_curto_ler(const char *nome, u32 *codigo)
++{
++	int len = strlen(nome), i, k, d;
++	u32 h;
++
++	if (len < CURTO_MINIMO || len > NOME_CURTO_MAXIMO)
++		return FALSE;
++	for (i = len - SUFIXO; i > 0; i--) {
++		if (nome[i] != '~' || (nome[i + SUFIXO] && nome[i + SUFIXO] != '.'))
++			continue;
++		for (h = 0, k = 1; k < SUFIXO; k++) {
++			if (nome[i + k] >= '0' && nome[i + k] <= '9')
++				d = nome[i + k] - '0';
++			else if (nome[i + k] >= 'A' && nome[i + k] <= 'F')
++				d = nome[i + k] - 'A' + 10;
++			else
++				break;
++			h = (h << 4) | d;
++		}
++		if (k == SUFIXO) {
++			*codigo = h;
++			return TRUE;
++		}
++	}
++	return FALSE;
++}
+--- a/ntfs-3g/src/nome_curto.h
++++ b/ntfs-3g/src/nome_curto.h
+@@ -0,0 +1,25 @@
++/*
++ * Nome acima de 255 bytes, mostrado encurtado e aberto pelo nome encurtado (NTFS Oficial, patch 0019).
++ *
++ * O NTFS guarda até 255 caracteres UTF-16, que em UTF-8 chegam a mais de 700 bytes; o kext (e o do Tuxera) só aceita 255 bytes. O NTFS-3G
++ * cortava no byte 255: letra partida no meio, nomes parecidos iguais na lista, e nenhum abria. Aqui o nome mostrado é
++ *   <começo>~<código>.<extensão>      ex.: 文文文…文~1A2B3C4D.txt
++ * O código sai do nome inteiro gravado no disco: é sempre o mesmo, e muda de um nome para outro. O disco não muda.
++ */
++#ifndef NOME_CURTO_H
++#define NOME_CURTO_H
++
++#include "types.h"
++
++#define NOME_CURTO_MAXIMO 255	/* FUSE_MAXNAMLEN do kext, em bytes */
++
++/* Código do nome como está no disco. */
++u32 nome_curto_codigo(const ntfschar *disco, int len);
++
++/* Encurta, no lugar, um nome UTF-8 de len bytes. Devolve o tamanho novo; o que cabe fica como está. */
++int nome_curto_fazer(char *nome, int len, u32 codigo);
++
++/* O nome tem a forma de um encurtado? Então *codigo recebe o código dele. */
++BOOL nome_curto_ler(const char *nome, u32 *codigo);
++
++#endif

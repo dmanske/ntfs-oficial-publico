@@ -1,0 +1,293 @@
+lowntfs-3g: keep U+F001..U+F027 in new names, instead of writing the characters Windows forbids (30/12/2026)
+
+Defect reported by XChikuX (github.com/XChikuX/ntfs-oficial-publico, patch 0010), who refuses such names. Here they are kept as macOS does.
+See docs/correcoes/2026-12-30_nomes-longos-e-caracteres-especiais.md.
+
+--- a/ntfs-3g/include/ntfs-3g/unistr.h
++++ b/ntfs-3g/include/ntfs-3g/unistr.h
+@@ -64,6 +64,8 @@
+  */
+ extern int ntfs_name_sfmconv(int ligado);
+ extern int ntfs_mbstoucs_name(const char *ins, ntfschar **outs);
++extern int ntfs_mbstoucs_newname(const char *ins, ntfschar **outs);
++extern BOOL ntfs_name_sfm_privado(const char *ins);
+ extern int ntfs_ucstombs_name(const ntfschar *ins, const int ins_len,
+ 		char **outs, int outs_len);
+ 
+--- a/ntfs-3g/libntfs-3g/dir.c
++++ b/ntfs-3g/libntfs-3g/dir.c
+@@ -623,6 +623,16 @@
+ 		if (item.name) {
+ 			item.namesize = strlen(item.name) + 1;
+ 			item.parent = dir_ni->mft_no;
++				/*
++				 * ntfsoficial: the new file may have been
++				 * looked for with another spelling (accents
++				 * joined or not, SFM characters): forget what
++				 * was not found in this folder
++				 */
++			item.inum = (u64)-1;
++			ntfs_invalidate_cache(dir_ni->vol->lookup_cache,
++					GENERIC(&item),
++					lookup_cache_inv_compare, CACHE_NOHASH);
+ 			item.inum = inum;
+ 			cached = (struct CACHED_LOOKUP*)ntfs_enter_cache(
+ 					dir_ni->vol->lookup_cache,
+--- a/ntfs-3g/libntfs-3g/unistr.c
++++ b/ntfs-3g/libntfs-3g/unistr.c
+@@ -1646,6 +1646,7 @@
+  * A troca é simétrica (a mesma tabela nos dois sentidos). Além dela, só no sentido Mac->disco um nome que TERMINA em
+  * '.' ou ' ' termina em U+F029 ou U+F028 (o Windows não aceita ponto/espaço no fim); no sentido disco->Mac,
+  * U+F029/U+F028 no fim voltam a '.' e ' '. "." e ".." nunca são trocados.
++ * Num nome NOVO, U+F001..U+F027 ficam como estão (ntfs_mbstoucs_newname).
+  * Desligado por padrão (só com a opção sfmconv).
+  */
+ static int sfmconv_ligado = 0;
+@@ -1687,17 +1688,20 @@
+ 			 && le16_to_cpu(nome[1]) == '.');
+ }
+ 
+-/* Mac -> disco, no lugar */
+-static void sfm_para_disco(ntfschar *nome, int len)
++/* Mac -> disco, no lugar. novo: nome que vai ser criado (ver ntfs_mbstoucs_newname) */
++static void sfm_para_disco(ntfschar *nome, int len, BOOL novo)
+ {
+ 	int i;
+-	u16 ultimo;
++	u16 c, ultimo;
+ 
+ 	if (len <= 0 || sfm_nome_especial(nome, len))
+ 		return;
+ 	ultimo = le16_to_cpu(nome[len - 1]);	/* o ORIGINAL, antes da troca */
+-	for (i = 0; i < len; i++)
+-		nome[i] = cpu_to_le16(sfm_troca(le16_to_cpu(nome[i])));
++	for (i = 0; i < len; i++) {
++		c = le16_to_cpu(nome[i]);
++		if (!novo || (c < 0xf001) || (c > 0xf027))
++			nome[i] = cpu_to_le16(sfm_troca(c));
++	}
+ 	if (ultimo == '.')
+ 		nome[len - 1] = cpu_to_le16(0xf029);
+ 	else if (ultimo == ' ')
+@@ -1728,8 +1732,36 @@
+ 
+ 	len = ntfs_mbstoucs(ins, outs);
+ 	if (sfmconv_ligado && len > 0 && *outs)
+-		sfm_para_disco(*outs, len);
++		sfm_para_disco(*outs, len, FALSE);
+ 	return len;
++}
++
++/*
++ * The same for a name about to be CREATED: U+F001..U+F027 are kept, not swapped into the characters Windows forbids.
++ * It is what macOS does (ucs_to_sfm in XNU, bsd/vfs/vfs_utfconv.c): "a<U+F022>b" and "a:b" are the same file, listed
++ * as "a:b". Tuxera swaps both ways and writes the ":".
++ */
++int ntfs_mbstoucs_newname(const char *ins, ntfschar **outs)
++{
++	int len;
++
++	len = ntfs_mbstoucs(ins, outs);
++	if (sfmconv_ligado && len > 0 && *outs)
++		sfm_para_disco(*outs, len, TRUE);
++	return len;
++}
++
++/* Is there any of U+F001..U+F027 in this UTF-8 name, with sfmconv on? Then it may be on disk in two ways. */
++BOOL ntfs_name_sfm_privado(const char *ins)
++{
++	const unsigned char *p = (const unsigned char*)ins;
++
++	if (sfmconv_ligado)
++		for (; *p; p++)
++			if ((p[0] == 0xef) && (p[1] == 0x80)
++			    && (p[2] >= 0x81) && (p[2] <= 0xa7))
++				return TRUE;
++	return FALSE;
+ }
+ 
+ /* nome NTFS (UTF-16) -> nome do Mac (UTF-8), com a troca do SFM se ligada; mesma devolução de ntfs_ucstombs() */
+--- a/ntfs-3g/src/lowntfs-3g.c
++++ b/ntfs-3g/src/lowntfs-3g.c
+@@ -383,6 +383,49 @@
+ 	return (ni);
+ }
+ 
++/*
++ * ntfsoficial: find a name given by the kext in an open folder. Returns the reference, or -1 (see errno). With uname,
++ * also gives the name as it is on disk, to be freed, which is what ntfs_delete() needs.
++ * A name with U+F001..U+F027 may be on disk with the character Windows forbids (written by Linux, or by us up to
++ * 1.0.1), which is how such a file is listed, or as it is (ntfs_mbstoucs_newname). The lookup cache is by Mac name and
++ * does not tell which: it is not used for them.
++ */
++static u64 ntfs_fuse_achar_nome(ntfs_inode *dir_ni, const char *name,
++			ntfschar **uname, int *uname_len)
++{
++	ntfschar *u = (ntfschar*)NULL;
++	int len = 0, erro;
++	BOOL privado = ntfs_name_sfm_privado(name);
++	u64 iref;
++
++	if (uname || privado) {
++		len = ntfs_mbstoucs_name(name, &u);
++		if (len < 0)
++			return ((u64)-1);
++	}
++	if (privado)
++		iref = ntfs_inode_lookup_by_name(dir_ni, u, len);
++	else
++		iref = ntfs_inode_lookup_by_mbsname(dir_ni, name);
++	if ((iref == (u64)-1) && (errno == ENOENT) && privado) {
++		free(u);
++		u = (ntfschar*)NULL;
++		len = ntfs_mbstoucs_newname(name, &u);
++		if (len < 0)
++			return ((u64)-1);
++		iref = ntfs_inode_lookup_by_name(dir_ni, u, len);
++	}
++	if (uname && (iref != (u64)-1)) {
++		*uname = u;
++		*uname_len = len;
++	} else {
++		erro = errno;
++		free(u);
++		errno = erro;
++	}
++	return (iref);
++}
++
+ static u64 ntfs_fuse_inode_lookup(fuse_ino_t parent, const char *name)
+ {
+ 	u64 ino = (u64)-1;
+@@ -393,7 +436,8 @@
+ 	dir_ni = ntfs_fuse_abrir_ino(parent);
+ 	if (dir_ni) {
+ 		/* Lookup file */
+-		inum = ntfs_inode_lookup_by_mbsname(dir_ni, name);
++		inum = ntfs_fuse_achar_nome(dir_ni, name,
++					(ntfschar**)NULL, (int*)NULL);
+ 			/* never return inodes 0 and 1 */
+ 		if (MREF(inum) <= 1) {
+ 			inum = (u64)-1;
+@@ -1100,8 +1144,8 @@
+ #else
+ 				ntfs_fuse_fill_security_context(req, &security);
+ #endif
+-				iref = ntfs_inode_lookup_by_mbsname(dir_ni,
+-								name);
++				iref = ntfs_fuse_achar_nome(dir_ni, name,
++						(ntfschar**)NULL, (int*)NULL);
+ 					/* never return inodes 0 and 1 */
+ 				if (MREF(iref) <= 1) {
+ 					iref = (u64)-1;
+@@ -2455,7 +2499,7 @@
+ 	int res = 0, uname_len, utarget_len;
+ 
+ 	/* Generate unicode filename. */
+-	uname_len = ntfs_mbstoucs_name(name, &uname);
++	uname_len = ntfs_mbstoucs_newname(name, &uname);
+ 	if ((uname_len < 0)
+ 	    || (ctx->windows_names
+ 		&& ntfs_forbidden_names(ctx->vol,uname,uname_len,TRUE))) {
+@@ -2704,7 +2748,7 @@
+ 		goto exit;
+ 	}
+ 	/* Generate unicode filename. */
+-	uname_len = ntfs_mbstoucs_name(newname, &uname);
++	uname_len = ntfs_mbstoucs_newname(newname, &uname);
+ 	if ((uname_len < 0)
+             || (ctx->windows_names
+                 && ntfs_forbidden_names(ctx->vol,uname,uname_len,TRUE))) {
+@@ -2835,7 +2879,7 @@
+ {
+ 	ntfschar *uname = NULL;
+ 	ntfs_inode *dir_ni = NULL, *ni = NULL;
+-	int res = 0, uname_len;
++	int res = 0, uname_len = 0;
+ 	u64 iref;
+ 	fuse_ino_t ino;
+ 	struct open_file *of;
+@@ -2857,14 +2901,8 @@
+ 		res = -errno;
+ 		goto exit;
+ 	}
+-	/* Generate unicode filename. */
+-	uname_len = ntfs_mbstoucs_name(name, &uname);
+-	if (uname_len < 0) {
+-		res = -errno;
+-		goto exit;
+-	}
+-	/* Open object for delete. */
+-	iref = ntfs_inode_lookup_by_mbsname(dir_ni, name);
++	/* Open object for delete, and get its name on disk. */
++	iref = ntfs_fuse_achar_nome(dir_ni, name, &uname, &uname_len);
+ 	if (iref == (u64)-1) {
+ 		res = -errno;
+ 		goto exit;
+@@ -3129,6 +3167,32 @@
+ 	return	ret;
+ }
+ 
++/*
++ * ntfsoficial: would this new name be, on disk, the one the file already has in this folder? It happens when another
++ * file has the forbidden character: ":" and U+F022 side by side, "a:b" renamed over "a<U+F022>b".
++ */
++static BOOL ntfs_fuse_mesmo_no_disco(fuse_ino_t parent, const char *newname,
++			fuse_ino_t ino)
++{
++	ntfschar *uname = (ntfschar*)NULL;
++	ntfs_inode *dir_ni;
++	BOOL mesmo = FALSE;
++	int len;
++
++	if (!ntfs_name_sfm_privado(newname))
++		return (FALSE);
++	dir_ni = ntfs_fuse_abrir_ino(parent);
++	if (dir_ni) {
++		len = ntfs_mbstoucs_newname(newname, &uname);
++		mesmo = (len > 0)
++			&& (MREF(ntfs_inode_lookup_by_name(dir_ni, uname, len))
++				== MREF(ino));
++		free(uname);
++		ntfs_inode_close(dir_ni);
++	}
++	return (mesmo);
++}
++
+ static void ntfs_fuse_rename(fuse_req_t req, fuse_ino_t parent,
+ 			const char *name, fuse_ino_t newparent,
+ 			const char *newname)
+@@ -3151,8 +3215,15 @@
+ 	}
+ 	/* Check whether target is present */
+ 	xino = ntfs_fuse_inode_lookup(newparent, newname);
+-	if (xino != (fuse_ino_t)-1) {
++	if (xino == ino) {
+ 			/*
++			 * ntfsoficial: two spellings of one name, or two hard
++			 * links: nothing to do, as in POSIX. Going on would
++			 * delete the file.
++			 */
++		ret = 0;
++	} else if (xino != (fuse_ino_t)-1) {
++			/*
+ 			 * Target exists : no need to check whether it
+ 			 * designates the same inode, this has already
+ 			 * been checked (by fuse ?)
+@@ -3172,8 +3243,14 @@
+ 				set_fuse_error(&ret);
+ 				goto out;
+ 			}
+-			ret = ntfs_fuse_rename_existing_dest(req, ino, parent,
+-						name, xino, newparent, newname);
++			if ((MREF(parent) == MREF(newparent))
++			    && ntfs_fuse_mesmo_no_disco(parent, newname, ino))
++				ret = ntfs_fuse_rm(req, newparent, newname,
++						RM_ANY);
++			else
++				ret = ntfs_fuse_rename_existing_dest(req, ino,
++						parent, name, xino, newparent,
++						newname);
+ 		}
+ 	} else {
+ 			/* target does not exist */
