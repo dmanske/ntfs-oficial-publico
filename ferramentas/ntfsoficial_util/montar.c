@@ -15,6 +15,7 @@
  */
 #include "comum.h"
 
+#include <fcntl.h>
 #include <libgen.h>
 #include <pwd.h>
 #include <stdio.h>
@@ -98,7 +99,13 @@ static void montar_opcoes(char *o, const preferencias_t *p, const controle_t *c,
 
     char copia[1024];
     strlcpy(copia, ponto, sizeof(copia));
-    snprintf(item, sizeof(item), "volname=%s", basename(copia)); juntar(o, item);
+    char *nome = basename(copia);
+    /* O nome vem do disco e o driver separa as opções por vírgula, sem escape: "a,umask=077" virava opção (30/12/2026). */
+    for (char *c2 = nome; *c2; c2++) {
+        if (*c2 == ',') *c2 = ';';
+        else if (*c2 == '\\') *c2 = '-';
+    }
+    snprintf(item, sizeof(item), "volname=%s", nome); juntar(o, item);
     if (so_leitura) juntar(o, "ro");
     if (sistema[0]) juntar(o, sistema);
 }
@@ -125,16 +132,28 @@ static bool esperar_montado(const char *ponto, int segundos)
 #define ESTADO_DIR "/private/var/tmp/" NOME
 static void gravar_motivo(const char *dispositivo, const char *motivo)
 {
-    char caminho[256];
+    char arquivo[64];
     const char *bsd = strrchr(dispositivo, '/');
     bsd = bsd ? bsd + 1 : dispositivo;
     if (strncmp(bsd, "rdisk", 5) == 0) bsd++;            /* sempre pelo nome do dispositivo de bloco */
+    snprintf(arquivo, sizeof(arquivo), "%s.motivo", bsd);
+    /* A pasta é gravável por todos (a montagem roda como root ou como a pessoa). Nunca seguir link simbólico: criado
+     * antes por outro usuário, faria o root mudar a permissão ou o conteúdo de um arquivo do sistema (30/12/2026). */
     mkdir(ESTADO_DIR, 01777);
-    chmod(ESTADO_DIR, 01777);
-    snprintf(caminho, sizeof(caminho), ESTADO_DIR "/%s.motivo", bsd);
-    if (!motivo) { unlink(caminho); return; }
-    FILE *f = fopen(caminho, "w");
-    if (f) { fputs(motivo, f); fclose(f); chmod(caminho, 0644); }
+    int pasta = open(ESTADO_DIR, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    if (pasta < 0) return;
+    struct stat e;
+    if (fstat(pasta, &e) == 0 && e.st_uid == geteuid()) fchmod(pasta, 01777);
+    unlinkat(pasta, arquivo, 0);
+    if (motivo) {
+        int f = openat(pasta, arquivo, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
+        if (f >= 0) {
+            fchmod(f, 0644);
+            if (write(f, motivo, strlen(motivo)) < 0) registro_erro("não gravei %s", arquivo);
+            close(f);
+        }
+    }
+    close(pasta);
 }
 
 /* Por que o disco ficou só para leitura (muda o texto do aviso e o que o app lê no arquivo .motivo). */

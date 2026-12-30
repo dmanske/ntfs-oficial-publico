@@ -1,0 +1,44 @@
+lowntfs-3g: protect the NTFS metadata files again (30/12/2026)
+
+The checks compared the number from the kext, which carries the sequence since patch 0004, with bare record numbers: never
+true, so $Boot, $Bitmap, $UpCase... could be written and truncated by name, and $Extend changed.
+See docs/correcoes/2026-12-30_arquivo-aberto-e-apagado.md.
+
+--- a/ntfs-3g/src/lowntfs-3g.c
++++ b/ntfs-3g/src/lowntfs-3g.c
+@@ -1638,7 +1638,7 @@
+ 			if (ctx->dmtime)
+ 				state |= CLOSE_DMTIME;
+ 			/* deny opening metadata files for writing */
+-			if (ino < FILE_first_user)
++			if (MREF(INODE(ino)) < FILE_first_user)
+ 				res = -EPERM;
+ 		}
+ 		ntfs_attr_close(na);
+@@ -1970,7 +1970,7 @@
+ 		goto exit;
+ 
+ 	/* deny truncating metadata files */
+-	if (ino < FILE_first_user) {
++	if (MREF(INODE(ino)) < FILE_first_user) {
+ 		errno = EPERM;
+ 		goto exit;
+ 	}
+@@ -2463,7 +2463,7 @@
+ 		goto exit;
+ 	}
+ 	/* Deny creating into $Extend */
+-	if (parent == FILE_Extend) {
++	if (MREF(INODE(parent)) == FILE_Extend) {
+ 		res = -EPERM;
+ 		goto exit;
+ 	}
+@@ -2847,7 +2847,7 @@
+ #endif /* defined(__sun) && defined (__SVR4) */
+ 
+ 	/* Deny removing from $Extend */
+-	if (parent == FILE_Extend) {
++	if (MREF(INODE(parent)) == FILE_Extend) {
+ 		res = -EPERM;
+ 		goto exit;
+ 	}

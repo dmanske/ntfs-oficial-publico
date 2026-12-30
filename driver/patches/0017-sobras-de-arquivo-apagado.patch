@@ -1,0 +1,121 @@
+lowntfs-3g: remove the ghosts of files deleted while open that outlived their mount (30/12/2026)
+
+At unmount, those never released; at mount, those left in the root by a crash or an unplugged disk (patch 0013).
+See docs/correcoes/2026-12-30_arquivo-aberto-e-apagado.md.
+
+--- a/ntfs-3g/src/lowntfs-3g.c
++++ b/ntfs-3g/src/lowntfs-3g.c
+@@ -2932,10 +2932,8 @@
+ 		 * As a consequence, we may have to create several
+ 		 * ghosts names for the same file.
+ 		 * The file may have been opened with a different name
+-		 * in a different parent directory. The ghost is
+-		 * nevertheless created in the parent directory of the
+-		 * name being unlinked, and permissions to do so are the
+-		 * same as required for unlinking.
++		 * in a different parent directory. ntfsoficial: the ghost
++		 * is created in the root of the volume.
+ 		 */
+ 	for (of=ctx->open_files; of; of = of->next) {
+ 			/*
+@@ -4325,6 +4323,70 @@
+ 					&wsl_ops, (void*)NULL);
+ }
+ #endif /* DISABLE_PLUGINS */
++
++/*
++ * ntfsoficial: ghosts (hidden names of files deleted while open) left in the root by a mount that did not end well:
++ * power cut, disk unplugged, driver killed. Nobody can have them open now, so they go away before the volume is used.
++ * Only the exact names made by ntfs_fuse_criar_ghost().
++ */
++struct sobras {
++	unsigned long long *numeros;
++	int quantas, cabem;
++};
++
++static int sobra_achada(void *arg, const ntfschar *name, const int name_len,
++		const int name_type __attribute__((unused)),
++		const s64 pos __attribute__((unused)),
++		const MFT_REF mref __attribute__((unused)),
++		const unsigned dt_type __attribute__((unused)))
++{
++	static const char prefixo[] = ".ghost-ntfs-3g-";
++	const int fixos = sizeof(prefixo) - 1;
++	struct sobras *s = (struct sobras*)arg;
++	unsigned long long n = 0, *mais;
++	int i, c;
++
++	if (name_len != fixos + 20)
++		return (0);
++	for (i = 0; i < name_len; i++) {
++		c = le16_to_cpu(name[i]);
++		if (i < fixos ? c != prefixo[i] : (c < '0' || c > '9'))
++			return (0);
++		if (i >= fixos)
++			n = n * 10 + (c - '0');
++	}
++	if (s->quantas == s->cabem) {
++		mais = (unsigned long long*)realloc(s->numeros,
++				(s->cabem + 64) * sizeof(*mais));
++		if (!mais)
++			return (0);	/* the others go in the next mount */
++		s->numeros = mais;
++		s->cabem += 64;
++	}
++	s->numeros[s->quantas++] = n;
++	return (0);
++}
++
++static void ntfs_fuse_limpar_ghosts(void)
++{
++	struct sobras s = { (unsigned long long*)NULL, 0, 0 };
++	char ghostname[GHOSTLTH];
++	ntfs_inode *dir_ni;
++	s64 pos = 0;
++	int i;
++
++	dir_ni = ntfs_inode_open(ctx->vol, FILE_root);
++	if (!dir_ni)
++		return;
++	ntfs_readdir(dir_ni, &pos, &s, sobra_achada);
++	ntfs_inode_close(dir_ni);
++	for (i = 0; i < s.quantas; i++) {
++		sprintf(ghostname, ghostformat, s.numeros[i]);
++		if (ntfs_fuse_rm((fuse_req_t)NULL, FILE_root, ghostname, RM_ANY))
++			ntfs_log_perror("Could not remove %s", ghostname);
++	}
++	free(s.numeros);
++}
+ 
+ static void ntfs_close(void)
+ {
+@@ -4354,6 +4416,20 @@
+ 		ntfs_destroy_security_context(&security);
+ 	}
+         
++		/*
++		 * ntfsoficial: files deleted while open and never released (forced unmount): drop their ghosts
++		 */
++	if (ctx->mounted && !NVolReadOnly(ctx->vol)) {
++		struct open_file *of;
++		char ghostname[GHOSTLTH];
++
++		for (of = ctx->open_files; of; of = of->next)
++			if (of->state & CLOSE_GHOST) {
++				sprintf(ghostname, ghostformat, of->ghost);
++				ntfs_fuse_rm((fuse_req_t)NULL, of->parent,
++						ghostname, RM_ANY);
++			}
++	}
+ 	if (ntfs_umount(ctx->vol, FALSE))
+ 		ntfs_log_perror("Failed to close volume %s", opts.device);
+         
+@@ -4490,6 +4566,8 @@
+ 					RM_LINK))
+ 			goto err_out;
+ 	}
++	if (!NVolReadOnly(vol))
++		ntfs_fuse_limpar_ghosts();
+         
+ 	errno = 0;
+ 	goto out;

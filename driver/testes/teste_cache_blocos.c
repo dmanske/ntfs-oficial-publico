@@ -13,6 +13,9 @@
  *  6. NTFSOFICIAL_CBCIO=0 desliga;
  *  7. gravação rápida de 400 MiB: nunca mais de ~128 MiB esperando o disco (fsync rápido);
  *  8. gravando sem parar por cima de um bloco que a thread está descarregando: o disco fica com o mais novo.
+ *  9. disco que some (patch 0015): logo a gravação passa a falhar, e o fsync e a desmontagem também;
+ * 10. um trecho ruim: o resto do volume continua sendo lido, as páginas boas do mesmo bloco chegam ao disco;
+ * 11. falha passageira: a thread grava de novo, o volume volta a aceitar gravação e nada se perde.
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -269,6 +272,80 @@ static void caso_por_cima(const char *nome)
 	printf("8. gravação nova durante a descarga: ok se nada acima\n");
 }
 
+/* Casos 9 a 11: o disco recusa gravações no trecho [ruim_i, ruim_f). */
+extern int (*cache_blocos_teste_gravacao)(int64_t off, int64_t tam);
+static _Atomic int64_t ruim_i, ruim_f;
+static _Atomic int ruim_erro;
+
+static int recusar(int64_t off, int64_t tam)
+{
+	return off < ruim_f && off + tam > ruim_i ? ruim_erro : 0;
+}
+
+static void caso_recusa(const char *nome)
+{
+	const int64_t T = 2048 * MIB, B = 16 * MIB;
+	char *ref = NULL, p[4096], r[4096];
+	int fd = open(nome, O_RDWR | O_CREAT | O_TRUNC, 0600), i, boas = 0, lidas = 0;
+	int64_t aceito = 0;
+	struct cache_blocos *c;
+
+	ref = malloc(MIB);
+	encher(ref, MIB);
+	encher(p, 4096);
+	CONFERIR(!ftruncate(fd, T), "ftruncate");
+	cache_blocos_teste_gravacao = recusar;
+
+	/* 9. o disco some */
+	ruim_i = 0; ruim_f = T; ruim_erro = ENXIO;
+	c = cache_blocos_criar(fd, 512, T);
+	for (i = 0; i < 1000; i++, aceito += MIB)
+		if (cache_blocos_gravar(c, ref, MIB, i * MIB) != MIB)
+			break;
+	CONFERIR(aceito <= 144 * MIB, "aceitou %lld MiB de um disco que sumiu", (long long)(aceito / MIB));
+	usleep(1500 * 1000);
+	CONFERIR(cache_blocos_gravar(c, p, 4096, 0) == -1 && errno == ENXIO, "continua aceitando");
+	CONFERIR(cache_blocos_descarregar(c) == -1, "1o fsync disse que gravou");
+	CONFERIR(cache_blocos_descarregar(c) == -1, "2o fsync disse que gravou");
+	CONFERIR(cache_blocos_destruir(c) == -1, "a desmontagem disse que gravou");
+	printf("9. disco que some: ok se nada acima (aceitou %lld MiB)\n", (long long)(aceito / MIB));
+
+	/* 10. um trecho ruim no bloco 0; todos os blocos ocupados e sujos */
+	ruim_i = 0; ruim_f = 4096; ruim_erro = EIO;
+	c = cache_blocos_criar(fd, 512, T);
+	cache_blocos_gravar(c, p, 4096, 0);
+	for (i = 0; i < 32; i++)
+		cache_blocos_gravar(c, p, 4096, i * B + 8 * MIB);
+	usleep(1500 * 1000);
+	for (i = 40; i < 100; i++)
+		lidas += cache_blocos_ler(c, r, 4096, i * B) == 4096;
+	CONFERIR(lidas == 60, "leituras boas que passaram: %d de 60", lidas);
+	CONFERIR(cache_blocos_ler(c, r, 4096, 0) == 4096 && !memcmp(r, p, 4096), "o trecho recusado saiu da memória");
+	CONFERIR(cache_blocos_destruir(c) == -1, "a desmontagem escondeu o erro");
+	for (i = 0; i < 32; i++)
+		boas += pread(fd, r, 4096, i * B + 8 * MIB) == 4096 && !memcmp(r, p, 4096);
+	CONFERIR(boas == 32, "páginas boas no disco: %d de 32", boas);
+	printf("10. um trecho ruim: ok se nada acima\n");
+
+	/* 11. falha passageira */
+	ruim_i = 0; ruim_f = T; ruim_erro = EIO;
+	c = cache_blocos_criar(fd, 512, T);
+	encher(p, 4096);
+	cache_blocos_gravar(c, p, 4096, 5 * MIB);
+	usleep(1500 * 1000);
+	CONFERIR(cache_blocos_gravar(c, p, 4096, 6 * MIB) == -1, "aceitou com erro pendente");
+	ruim_f = 0;
+	usleep(2500 * 1000);
+	CONFERIR(cache_blocos_gravar(c, p, 4096, 7 * MIB) == 4096, "não voltou a aceitar");
+	CONFERIR(!cache_blocos_destruir(c), "destruir");
+	for (i = 5; i < 8; i += 2)
+		CONFERIR(pread(fd, r, 4096, i * MIB) == 4096 && !memcmp(r, p, 4096), "perdeu a gravação em %d MiB", i);
+	printf("11. falha passageira: ok se nada acima\n");
+	cache_blocos_teste_gravacao = NULL;
+	close(fd);
+	free(ref);
+}
+
 int main(int argc, char **argv)
 {
 	const char *nome = argc > 1 ? argv[1] : "/tmp/teste-cache-blocos.img";
@@ -279,6 +356,7 @@ int main(int argc, char **argv)
 	caso_fim_do_disco(nome);
 	caso_limite(nome);
 	caso_por_cima(nome);
+	caso_recusa(nome);
 	setenv("NTFSOFICIAL_CBCIO", "0", 1);
 	CONFERIR(!cache_blocos_ligado(), "NTFSOFICIAL_CBCIO=0 não desligou");
 	unsetenv("NTFSOFICIAL_CBCIO");

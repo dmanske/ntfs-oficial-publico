@@ -1,0 +1,140 @@
+lowntfs-3g: keep the data of a file deleted while open (30/12/2026)
+
+Since patch 0004 of->ino carries the sequence, and ntfs_fuse_rm() compared it with the bare record number: never equal,
+so no ghost was made, the record was freed, and later writes failed (EIO) or landed in the file that reused it.
+The ghost now goes to the root of the volume: in the folder of the file, it kept that folder from being deleted.
+See docs/correcoes/2026-12-30_arquivo-aberto-e-apagado.md.
+
+--- a/ntfs-3g/src/lowntfs-3g.c
++++ b/ntfs-3g/src/lowntfs-3g.c
+@@ -2762,20 +2762,62 @@
+ 		fuse_reply_err(req, -res);
+ 	else
+ 		fuse_reply_entry(req, &entry);
++}
++
++/*
++ * ntfsoficial: give a file deleted while open a hidden name in the folder `pasta`, so its data live until it is
++ * closed. NTFS-3G makes it in the folder of the deleted name, which could then not be deleted ("Directory not
++ * empty") while the file was open; ntfs_fuse_rm() uses the root of the volume, and the folder only if that fails.
++ * No inode may be open on entry. of is changed only on success.
++ */
++static int ntfs_fuse_criar_ghost(fuse_req_t req, struct open_file *of,
++			fuse_ino_t pasta)
++{
++	char ghostname[GHOSTLTH];
++	ntfschar *ugname = (ntfschar*)NULL;
++	ntfs_inode *dir_ni, *gni;
++	u64 gref;
++	int ugname_len, res;
++
++	sprintf(ghostname, ghostformat, ++ctx->latest_ghost);
++	ugname_len = ntfs_mbstoucs(ghostname, &ugname);
++	if (ugname_len < 0)
++		return (-errno);
++	dir_ni = ntfs_inode_open(ctx->vol, INODE(pasta));
++	if (!dir_ni) {
++		res = -errno;
++		free(ugname);
++		return (res);
++	}
++		/* sweep a ghost left by a mount that did not end well */
++	gref = ntfs_inode_lookup_by_mbsname(dir_ni, ghostname);
++	gni = (gref == (u64)-1 ? (ntfs_inode*)NULL
++			: ntfs_inode_open(ctx->vol, MREF(gref)));
++	if (gni)	/* always closes gni and dir_ni */
++		ntfs_delete(ctx->vol, (char*)NULL, gni, dir_ni,
++				ugname, ugname_len);
++	else
++		ntfs_inode_close(dir_ni);
++	free(ugname);
++	res = ntfs_fuse_newlink(req, of->ino, pasta, ghostname,
++				(struct fuse_entry_param*)NULL);
++	if (!res) {
++		of->state |= CLOSE_GHOST;
++		of->parent = pasta;
++		of->ghost = ctx->latest_ghost;
++	}
++	return (res);
+ }
+ 
+ static int ntfs_fuse_rm(fuse_req_t req, fuse_ino_t parent, const char *name,
+ 			enum RM_TYPES rm_type __attribute__((unused)))
+ {
+ 	ntfschar *uname = NULL;
+-	ntfschar *ugname;
+ 	ntfs_inode *dir_ni = NULL, *ni = NULL;
+ 	int res = 0, uname_len;
+-	int ugname_len;
+ 	u64 iref;
+ 	fuse_ino_t ino;
+ 	struct open_file *of;
+-	char ghostname[GHOSTLTH];
+ #if !KERNELPERMS | (POSIXACLS & !KERNELACLS)
+ 	struct SECURITY_CONTEXT security;
+ #endif
+@@ -2875,49 +2917,32 @@
+ 		 * same as required for unlinking.
+ 		 */
+ 	for (of=ctx->open_files; of; of = of->next) {
+-		if ((of->ino == ino) && !(of->state & CLOSE_GHOST)) {
+-			/* file was open, create a ghost in unlink parent */
+-			ntfs_inode *gni;
+-			u64 gref;
+-
+-			/* ni has to be closed for linking ghost */
++			/*
++			 * ntfsoficial: of->ino is the number given to the kext,
++			 * with the sequence (patch 0004), ino is the bare record
++			 */
++		if ((MREF(INODE(of->ino)) == ino)
++		    && !(of->state & CLOSE_GHOST)) {
++			/* file was open, create a ghost */
++			/* ni and dir_ni have to be closed for linking it */
+ 			if (ni) {
+ 				if (ntfs_inode_close(ni)) {
++					ni = (ntfs_inode*)NULL;
+ 					res = -errno;
+ 					goto exit;
+ 				}
+ 				ni = (ntfs_inode*)NULL;
+ 			}
+-			of->state |= CLOSE_GHOST;
+-			of->parent = parent;
+-			of->ghost = ++ctx->latest_ghost;
+-			sprintf(ghostname,ghostformat,of->ghost);
+-				/* Generate unicode filename. */
+-			ugname = (ntfschar*)NULL;
+-			ugname_len = ntfs_mbstoucs(ghostname, &ugname);
+-			if (ugname_len < 0) {
++			if (ntfs_inode_close(dir_ni)) {
++				dir_ni = (ntfs_inode*)NULL;
+ 				res = -errno;
+ 				goto exit;
+ 			}
+-			/* sweep existing ghost if any, ignoring errors */
+-			gref = ntfs_inode_lookup_by_mbsname(dir_ni, ghostname);
+-			if (gref != (u64)-1) {
+-				gni = ntfs_inode_open(ctx->vol, MREF(gref));
+-				ntfs_delete(ctx->vol, (char*)NULL, gni, dir_ni,
+-					 ugname, ugname_len);
+-				/* ntfs_delete() always closes gni and dir_ni */
+-				dir_ni = (ntfs_inode*)NULL;
+-			} else {
+-				if (ntfs_inode_close(dir_ni)) {
+-					res = -errno;
+-					goto out;
+-				}
+-				dir_ni = (ntfs_inode*)NULL;
+-			}
+-			free(ugname);
+-			res = ntfs_fuse_newlink(req, of->ino, parent, ghostname,
+-					(struct fuse_entry_param*)NULL);
++			dir_ni = (ntfs_inode*)NULL;
++			res = ntfs_fuse_criar_ghost(req, of, FILE_root);
+ 			if (res)
++				res = ntfs_fuse_criar_ghost(req, of, parent);
++			if (res)
+ 				goto out;
+ 				/* now reopen then parent directory */
+ 			dir_ni = ntfs_inode_open(ctx->vol, INODE(parent));

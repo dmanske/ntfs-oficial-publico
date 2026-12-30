@@ -1,0 +1,405 @@
+lowntfs-3g: check the sequence of every inode opened by a number from the kext (30/12/2026)
+
+Defect found, and approach taken from, XChikuX (github.com/XChikuX/ntfs-oficial-publico, patch 0012, GPL-2.0).
+See docs/correcoes/2026-12-30_arquivo-aberto-e-apagado.md.
+
+--- a/ntfs-3g/src/lowntfs-3g.c
++++ b/ntfs-3g/src/lowntfs-3g.c
+@@ -361,7 +361,28 @@
+ 	}
+ 	return (ctx->security.mapping[MAPUSERS] != (struct MAPPING*)NULL);
+ }
++
++/*
++ * ntfsoficial: open the inode for a number that came from the kext. The number carries the sequence of the MFT
++ * record (patch 0004), but the inode cache of ntfs_inode_open() compares the record only: with the record already
++ * reused, a number of a deleted file or folder opened the new one. Here the sequence is always compared, and a
++ * mismatch answers ENOENT, on which the kext drops the vnode. Numbers without a sequence (root) open as before.
++ */
++static ntfs_inode *ntfs_fuse_abrir_ino(fuse_ino_t ino)
++{
++	MFT_REF mref = INODE(ino);
++	ntfs_inode *ni;
+ 
++	ni = ntfs_inode_open(ctx->vol, MREF(mref));
++	if (ni && MSEQNO(mref)
++	    && (MSEQNO(mref) != le16_to_cpu(ni->mrec->sequence_number))) {
++		ntfs_inode_close(ni);
++		ni = (ntfs_inode*)NULL;
++		errno = ENOENT;
++	}
++	return (ni);
++}
++
+ static u64 ntfs_fuse_inode_lookup(fuse_ino_t parent, const char *name)
+ {
+ 	u64 ino = (u64)-1;
+@@ -369,7 +390,7 @@
+ 	ntfs_inode *dir_ni;
+ 
+ 	/* Open target directory. */
+-	dir_ni = ntfs_inode_open(ctx->vol, INODE(parent));
++	dir_ni = ntfs_fuse_abrir_ino(parent);
+ 	if (dir_ni) {
+ 		/* Lookup file */
+ 		inum = ntfs_inode_lookup_by_mbsname(dir_ni, name);
+@@ -417,7 +438,7 @@
+ 		if (ni)
+ 			ni2 = ni;
+ 		else
+-			ni2 = ntfs_inode_open(ctx->vol, INODE(ino));
++			ni2 = ntfs_fuse_abrir_ino(ino);
+ 		allowed = 0;
+ 		if (ni2) {
+ 			allowed = (ntfs_get_owner_mode(scx,ni2,&stbuf) >= 0)
+@@ -542,7 +563,7 @@
+ 	struct timespec crtime = { 0, 0 };
+ 	int res = 0;
+ 
+-	ni = ntfs_inode_open(ctx->vol, INODE(ino));
++	ni = ntfs_fuse_abrir_ino(ino);
+ 	if (!ni) {
+ 		fuse_reply_err(req, errno);
+ 		return;
+@@ -996,7 +1017,7 @@
+ 	struct stat stbuf;
+ 	struct SECURITY_CONTEXT security;
+ 
+-	ni = ntfs_inode_open(ctx->vol, INODE(ino));
++	ni = ntfs_fuse_abrir_ino(ino);
+ 	if (!ni)
+ 		res = -errno;
+ 	else {
+@@ -1065,7 +1086,7 @@
+ 	BOOL ok = FALSE;
+ 
+ 	if (strlen(name) < 256) {
+-		dir_ni = ntfs_inode_open(ctx->vol, INODE(parent));
++		dir_ni = ntfs_fuse_abrir_ino(parent);
+ 		if (dir_ni) {
+ #if !KERNELPERMS | (POSIXACLS & !KERNELACLS)
+ 			/*
+@@ -1154,7 +1175,7 @@
+ 	int res = 0;
+ 
+ 	/* Get inode. */
+-	ni = ntfs_inode_open(ctx->vol, INODE(ino));
++	ni = ntfs_fuse_abrir_ino(ino);
+ 	if (!ni) {
+ 		res = -errno;
+ 		goto exit;
+@@ -1378,7 +1399,7 @@
+ 	ntfs_fuse_fill_context_t *fill;
+ 	struct SECURITY_CONTEXT security;
+ 
+-	ni = ntfs_inode_open(ctx->vol, INODE(ino));
++	ni = ntfs_fuse_abrir_ino(ino);
+ 	if (ni) {
+ 		if (ntfs_fuse_fill_security_context(req, &security)) {
+ 			if (fi->flags & O_WRONLY)
+@@ -1450,7 +1471,7 @@
+ 			const plugin_operations_t *ops;
+ 			REPARSE_POINT *reparse;
+ 
+-			ni = ntfs_inode_open(ctx->vol, INODE(ino));
++			ni = ntfs_fuse_abrir_ino(ino);
+ 			if (ni) {
+ 				if (ni->flags & FILE_ATTR_REPARSE_POINT) {
+ 					memcpy(&ufi, fi, sizeof(ufi));
+@@ -1482,7 +1503,7 @@
+ 	s64 pos = 0;
+ 	int err = 0;
+ 
+-	ni = ntfs_inode_open(ctx->vol,INODE(ino));
++	ni = ntfs_fuse_abrir_ino(ino);
+ 	if (!ni)
+ 		return -errno;
+ 	if (ni->flags & FILE_ATTR_REPARSE_POINT) {
+@@ -1562,7 +1583,7 @@
+ 	struct SECURITY_CONTEXT security;
+ #endif
+ 
+-	ni = ntfs_inode_open(ctx->vol, INODE(ino));
++	ni = ntfs_fuse_abrir_ino(ino);
+ 	if (ni) {
+ 		if (!(ni->flags & FILE_ATTR_REPARSE_POINT)) {
+ 			na = ntfs_attr_open(ni, AT_DATA, AT_UNNAMED, 0);
+@@ -1670,7 +1691,7 @@
+ 		goto exit;
+ 	}
+ 
+-	ni = ntfs_inode_open(ctx->vol, INODE(ino));
++	ni = ntfs_fuse_abrir_ino(ino);
+ 	if (!ni) {
+ 		res = -errno;
+ 		goto exit;
+@@ -1751,7 +1772,7 @@
+ 	ntfs_attr *na = NULL;
+ 	int res, total = 0;
+ 
+-	ni = ntfs_inode_open(ctx->vol, INODE(ino));
++	ni = ntfs_fuse_abrir_ino(ino);
+ 	if (!ni) {
+ 		res = -errno;
+ 		goto exit;
+@@ -1821,7 +1842,7 @@
+ 	    && !ctx->silent) {
+ 		res = -EOPNOTSUPP;
+ 	} else {
+-		ni = ntfs_inode_open(ctx->vol, INODE(ino));
++		ni = ntfs_fuse_abrir_ino(ino);
+ 		if (!ni)
+ 			res = -errno;
+ 		else {
+@@ -1862,7 +1883,7 @@
+ 		res = -EOPNOTSUPP;
+ 	else {
+ 		res = 0;
+-		ni = ntfs_inode_open(ctx->vol, INODE(ino));
++		ni = ntfs_fuse_abrir_ino(ino);
+ 		if (!ni)
+ 			res = -errno;
+ 		else {
+@@ -1904,7 +1925,7 @@
+ 		res = -EOPNOTSUPP;
+ 	else {
+ 		res = 0;
+-		ni = ntfs_inode_open(ctx->vol, INODE(ino));
++		ni = ntfs_fuse_abrir_ino(ino);
+ 		if (!ni)
+ 			res = -errno;
+ 		else {
+@@ -1944,7 +1965,7 @@
+ 	int res;
+ 	s64 oldsize;
+ 
+-	ni = ntfs_inode_open(ctx->vol, INODE(ino));
++	ni = ntfs_fuse_abrir_ino(ino);
+ 	if (!ni)
+ 		goto exit;
+ 
+@@ -2023,7 +2044,7 @@
+ 	ntfs_inode *ni;
+ 	int res = 0;
+ 
+-	ni = ntfs_inode_open(ctx->vol, INODE(ino));
++	ni = ntfs_fuse_abrir_ino(ino);
+ 	if (!ni)
+ 		return -errno;
+ 
+@@ -2102,7 +2123,7 @@
+ 	BOOL writeok;
+ #endif
+ 
+-	ni = ntfs_inode_open(ctx->vol, INODE(ino));
++	ni = ntfs_fuse_abrir_ino(ino);
+ 	if (!ni)
+ 		return -errno;
+         
+@@ -2182,7 +2203,7 @@
+ 			| FUSE_SET_ATTR_UID | FUSE_SET_ATTR_GID
+ 			| FUSE_SET_ATTR_SIZE
+ 			| FUSE_SET_ATTR_ATIME | FUSE_SET_ATTR_MTIME))) {
+-		ni = ntfs_inode_open(ctx->vol, INODE(ino));
++		ni = ntfs_fuse_abrir_ino(ino);
+ 		if (!ni)
+ 			res = -errno;
+ 		else {
+@@ -2286,7 +2307,7 @@
+ 	if (NVolReadOnly(ctx->vol))
+ 		return -EROFS;
+ 	ntfs_fuse_fill_security_context(req, &security);
+-	ni = ntfs_inode_open(ctx->vol, INODE(ino));
++	ni = ntfs_fuse_abrir_ino(ino);
+ 	if (!ni)
+ 		return -errno;
+ #if !KERNELPERMS | (POSIXACLS & !KERNELACLS)
+@@ -2391,7 +2412,7 @@
+ 		else
+ 			res = -EOPNOTSUPP;
+ 	} else {
+-		ni = ntfs_inode_open(ctx->vol, INODE(ino));
++		ni = ntfs_fuse_abrir_ino(ino);
+ 		if (!ni) {
+ 			res = -errno;
+ 		} else {
+@@ -2447,7 +2468,7 @@
+ 		goto exit;
+ 	}
+ 	/* Open parent directory. */
+-	dir_ni = ntfs_inode_open(ctx->vol, INODE(parent));
++	dir_ni = ntfs_fuse_abrir_ino(parent);
+ 	if (!dir_ni) {
+ 		res = -errno;
+ 		goto exit;
+@@ -2670,7 +2691,7 @@
+ 	struct SECURITY_CONTEXT security;
+ 
+ 	/* Open file for which create hard link. */
+-	ni = ntfs_inode_open(ctx->vol, INODE(ino));
++	ni = ntfs_fuse_abrir_ino(ino);
+ 	if (!ni) {
+ 		res = -errno;
+ 		goto exit;
+@@ -2691,7 +2712,7 @@
+ 		goto exit;
+ 	}
+ 	/* Open parent directory. */
+-	dir_ni = ntfs_inode_open(ctx->vol, INODE(newparent));
++	dir_ni = ntfs_fuse_abrir_ino(newparent);
+ 	if (!dir_ni) {
+ 		res = -errno;
+ 		goto exit;
+@@ -2783,7 +2804,7 @@
+ 	ugname_len = ntfs_mbstoucs(ghostname, &ugname);
+ 	if (ugname_len < 0)
+ 		return (-errno);
+-	dir_ni = ntfs_inode_open(ctx->vol, INODE(pasta));
++	dir_ni = ntfs_fuse_abrir_ino(pasta);
+ 	if (!dir_ni) {
+ 		res = -errno;
+ 		free(ugname);
+@@ -2831,7 +2852,7 @@
+ 		goto exit;
+ 	}
+ 	/* Open parent directory. */
+-	dir_ni = ntfs_inode_open(ctx->vol, INODE(parent));
++	dir_ni = ntfs_fuse_abrir_ino(parent);
+ 	if (!dir_ni) {
+ 		res = -errno;
+ 		goto exit;
+@@ -2880,7 +2901,7 @@
+ 		if (res)
+ 			goto exit;
+ 		isdir = S_ISDIR(st.st_mode);
+-		dir_ni = ntfs_inode_open(ctx->vol, INODE(parent));
++		dir_ni = ntfs_fuse_abrir_ino(parent);
+ 		if (!dir_ni) {
+ 			res = -errno;
+ 			goto exit;
+@@ -2945,7 +2966,7 @@
+ 			if (res)
+ 				goto out;
+ 				/* now reopen then parent directory */
+-			dir_ni = ntfs_inode_open(ctx->vol, INODE(parent));
++			dir_ni = ntfs_fuse_abrir_ino(parent);
+ 			if (!dir_ni) {
+ 				res = -errno;
+ 				goto exit;
+@@ -3082,7 +3103,7 @@
+ 			 * for unlinking is different from condition for
+ 			 * linking
+ 			 */
+-		newdir_ni = ntfs_inode_open(ctx->vol, INODE(newparent));
++		newdir_ni = ntfs_fuse_abrir_ino(newparent);
+ 		if (newdir_ni) {
+ 			if (!ntfs_fuse_fill_security_context(req,&security)
+ 			    || ntfs_allowed_dir_access(&security, newdir_ni,
+@@ -3138,7 +3159,7 @@
+ 			 * designates the same inode, this has already
+ 			 * been checked (by fuse ?)
+ 			 */
+-		ni = ntfs_inode_open(ctx->vol, INODE(xino));
++		ni = ntfs_fuse_abrir_ino(xino);
+ 		if (!ni)
+ 			ret = -errno;
+ 		else {
+@@ -3191,7 +3212,7 @@
+ 		res = 0;
+ 		goto out;
+ 	}
+-	ni = ntfs_inode_open(ctx->vol, INODE(ino));
++	ni = ntfs_fuse_abrir_ino(ino);
+ 	if (!ni) {
+ 		res = -errno;
+ 		goto exit;
+@@ -3308,7 +3329,7 @@
+ 	if (flags & FUSE_IOCTL_COMPAT) {
+ 		ret = -ENOSYS;
+ 	} else {
+-		ni = ntfs_inode_open(ctx->vol, INODE(ino));
++		ni = ntfs_fuse_abrir_ino(ino);
+ 		if (!ni) {
+ 			ret = -errno;
+ 			goto fail;
+@@ -3358,7 +3379,7 @@
+ 		goto done;
+ 	}
+ 
+-	ni = ntfs_inode_open(ctx->vol, INODE(ino));
++	ni = ntfs_fuse_abrir_ino(ino);
+ 	if (!ni) {
+ 		ret = -errno;
+ 		goto done;
+@@ -3457,7 +3478,7 @@
+ 			acctype = S_IEXEC | S_IWRITE;
+ 		else
+ 			acctype = S_IEXEC;
+-		ni = ntfs_inode_open(ctx->vol, INODE(ino));
++		ni = ntfs_fuse_abrir_ino(ino);
+ 			/* basic access was checked previously in a lookup */
+ 		if (ni && (acctype != S_IEXEC)) {
+ 			bad = FALSE;
+@@ -3578,7 +3599,7 @@
+ #if !KERNELPERMS | (POSIXACLS & !KERNELACLS)
+ 	ntfs_fuse_fill_security_context(req, &security);
+ #endif
+-	ni = ntfs_inode_open(ctx->vol, INODE(ino));
++	ni = ntfs_fuse_abrir_ino(ino);
+ 	if (!ni) {
+ 		ret = -errno;
+ 		goto out;
+@@ -3699,7 +3720,7 @@
+ 			 * Standard access control has been done by fuse/kernel
+ 			 */
+ 		if (!size || value) {
+-			ni = ntfs_inode_open(ctx->vol, INODE(ino));
++			ni = ntfs_fuse_abrir_ino(ino);
+ 			if (ni) {
+ 					/* user mapping not mandatory */
+ 				ntfs_fuse_fill_security_context(req, &security);
+@@ -3746,7 +3767,7 @@
+ 		goto out;
+ 	}
+ #endif
+-	ni = ntfs_inode_open(ctx->vol, INODE(ino));
++	ni = ntfs_fuse_abrir_ino(ino);
+ 	if (!ni) {
+ 		res = -errno;
+ 		goto out;
+@@ -3885,7 +3906,7 @@
+ 			ni = ntfs_check_access_xattr(req, &security,
+ 					ino, attr, TRUE);
+ 		else
+-			ni = ntfs_inode_open(ctx->vol, INODE(ino));
++			ni = ntfs_fuse_abrir_ino(ino);
+ 		if (ni) {
+ 				/*
+ 				 * user mapping is not mandatory
+@@ -3952,7 +3973,7 @@
+ 			goto out;
+ 		}
+ #endif
+-	ni = ntfs_inode_open(ctx->vol, INODE(ino));
++	ni = ntfs_fuse_abrir_ino(ino);
+ 	if (!ni) {
+ 		res = -errno;
+ 		goto out;
+@@ -4132,7 +4153,7 @@
+ 				ni = ntfs_check_access_xattr(req, &security,
+ 						ino, attr, TRUE);
+ 			else
+-				ni = ntfs_inode_open(ctx->vol, INODE(ino));
++				ni = ntfs_fuse_abrir_ino(ino);
+ 			if (ni) {
+ 				/*
+ 				 * user mapping is not mandatory
+@@ -4202,7 +4223,7 @@
+ 			goto out;
+ 		}
+ #endif
+-	ni = ntfs_inode_open(ctx->vol, INODE(ino));
++	ni = ntfs_fuse_abrir_ino(ino);
+ 	if (!ni) {
+ 		res = -errno;
+ 		goto out;
