@@ -7,7 +7,8 @@ source "$(dirname "$0")/config.sh"
 [ "${PULAR_PREPARO:-0}" = 1 ] || bash "${RAIZ}/scripts/preparar-fontes.sh"
 
 # gnu17: o código de 2018 usa casts no estilo antigo (int(*)()), que no C23 (padrão do clang novo) viram erro
-CFLAGS_COMUM="-std=gnu17 -mmacosx-version-min=${MACOS_MINIMO} -O2"
+# errno_preservado.h: o free() do macOS troca o errno depois do fork (docs/correcoes/2027-01-01_erro-22-passageiro.md)
+CFLAGS_COMUM="-std=gnu17 -mmacosx-version-min=${MACOS_MINIMO} -O2 -include ${RAIZ}/driver/incluir/errno_preservado.h"
 
 rodar() {  # rodar <log> <comando...>: mostra só os erros se falhar
     local log="$1"; shift

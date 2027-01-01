@@ -66,6 +66,7 @@ Detalhes em [`docs/ARQUITETURA.md`](docs/ARQUITETURA.md) e [`docs/modulos/`](doc
 
 | Versão | Data | O que mudou |
 |---|---|---|
+| 1.0.3 | 01/01/2027 | Correção: ao listar uma pasta ou consultar um arquivo, o disco às vezes respondia "Invalid argument" (erro 22) sem motivo, e programas que mexem em muitos arquivos podiam parar no meio. Extensão de kernel sem mudança |
 | 1.0.2 | 30/12/2026 | Correção: arquivo com nome muito longo (mais de 255 bytes, comum em chinês, russo ou com emoji) agora abre, com o nome encurtado na tela e inteiro no disco. Caracteres especiais que o Windows aceita não viram mais `:` e parecidos. Relato do fork de [XChikuX](https://github.com/XChikuX). Extensão de kernel sem mudança |
 | 1.0.1 | 30/12/2026 | Correção importante: um programa que continuava gravando num arquivo já apagado podia gravar dentro de outro arquivo (versões 0.2.0 a 1.0.0). O driver também avisa quando o disco para de aceitar gravação e protege os arquivos internos do NTFS. Parte da correção veio do fork de [XChikuX](https://github.com/XChikuX). Extensão de kernel sem mudança |
 | 1.0.0 | 30/12/2026 | Lista de pasta corrigida por inteiro: além do que a 0.2.7 corrigiu, não repete mais um nome no fim quando a pasta muda durante a leitura. Extensão de kernel sem mudança |
